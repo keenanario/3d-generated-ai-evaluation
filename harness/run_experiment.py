@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -102,21 +104,37 @@ def prepare_hermes_home(hermes_home: Path, api_key: str):
     shutil.copy2(HERMES_CONFIG_TEMPLATE, hermes_home / "config.yaml")
     (hermes_home / ".env").write_text(f"OPENROUTER_API_KEY={api_key}\n", encoding="utf-8")
 
+def read_first_existing(sc_dir: Path, candidates: list[str]) -> str:
+    for name in candidates:
+        p = sc_dir / name
+        if p.exists():
+            return p.read_text(encoding="utf-8")
+    raise FileNotFoundError(f"None of {candidates} found in {sc_dir}")
 
 def build_stage_prompt(scenario_id: str, stage: str) -> str:
     sc_dir = SCENARIOS_DIR / scenario_id
     if stage == "v0":
-        parts = [SYSTEM_WRAPPER, (sc_dir / "specification.md").read_text(encoding="utf-8")]
+        parts = [SYSTEM_WRAPPER]
+        spec_found = False
+        for name in ("specification.md", "v0_prompt.md", "v0.md"):
+            p = sc_dir / name
+            if p.exists():
+                parts.append(p.read_text(encoding="utf-8"))
+                spec_found = True
+                break
         arch = sc_dir / "architecture.md"
         if arch.exists():
             parts.append(arch.read_text(encoding="utf-8"))
+        elif not spec_found:
+            raise FileNotFoundError(f"Tidak ada specification.md / v0_prompt.md / architecture.md di {sc_dir}")
         return "\n\n---\n\n".join(parts)
     elif stage == "v1":
-        return f"{SYSTEM_WRAPPER}\n\n---\n\n{(sc_dir / 'evolution_01.md').read_text(encoding='utf-8')}"
+        ev1 = read_first_existing(sc_dir, ["evolution_01.md", "v1_prompt.md", "v1.md"])
+        return f"{SYSTEM_WRAPPER}\n\n---\n\n{ev1}"
     elif stage == "v2":
-        return f"{SYSTEM_WRAPPER}\n\n---\n\n{(sc_dir / 'evolution_02.md').read_text(encoding='utf-8')}"
+        ev2 = read_first_existing(sc_dir, ["evolution_02.md", "v2_prompt.md", "v2.md"])
+        return f"{SYSTEM_WRAPPER}\n\n---\n\n{ev2}"
     raise ValueError(f"Unknown stage: {stage}")
-
 
 def run_hermes_stage(
     workspace: Path,
