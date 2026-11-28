@@ -73,6 +73,18 @@ def check_npm_build(repo_dir: Path) -> tuple[bool, str]:
     log = (proc.stdout + "\n" + proc.stderr).strip()[-1500:]
     return ok, log
 
+def make_copy_ignore(root_src: Path):
+    """Abaikan dist & .scannerwork hanya di root agar folder dist/ di dalam node_modules tidak ikut terhapus."""
+    root_resolved = root_src.resolve()
+    root_only_ignore = {"dist", ".scannerwork"}
+
+    def _ignore(current_dir: str, entries: list[str]) -> set[str]:
+        ignored = {e for e in entries if e == ".git"}
+        if Path(current_dir).resolve() == root_resolved:
+            ignored |= {e for e in entries if e in root_only_ignore}
+        return ignored
+
+    return _ignore
 
 def prepare_workspace(target_dir: Path, scenario_id: str, from_canonical_v1: bool = False):
     if target_dir.exists():
@@ -80,9 +92,19 @@ def prepare_workspace(target_dir: Path, scenario_id: str, from_canonical_v1: boo
 
     if from_canonical_v1:
         src = SCENARIOS_DIR / scenario_id / "canonical_v1"
-        shutil.copytree(src, target_dir, ignore=shutil.ignore_patterns(".git", "dist", ".scannerwork"))
+        shutil.copytree(
+            src,
+            target_dir,
+            symlinks=True,
+            ignore=make_copy_ignore(src),
+        )
     else:
-        shutil.copytree(STARTER_REPO, target_dir, ignore=shutil.ignore_patterns(".git", "dist", ".scannerwork"))
+        shutil.copytree(
+            STARTER_REPO,
+            target_dir,
+            symlinks=True,
+            ignore=make_copy_ignore(STARTER_REPO),
+        )
         # Salin reference GLB khusus skenario ke public/assets/
         ref_name = SCENARIOS[scenario_id]["ref_glb"]
         ref_src = SCENARIOS_DIR / scenario_id / "ref_assets" / ref_name
@@ -90,7 +112,6 @@ def prepare_workspace(target_dir: Path, scenario_id: str, from_canonical_v1: boo
         assets_dst.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ref_src, assets_dst / ref_name)
 
-    # Pastikan node_modules tersedia (install cepat offline/lockfile jika belum tersalin)
     if not (target_dir / "node_modules").exists():
         run_cmd(["npm", "ci"], cwd=target_dir, timeout=300)
 
@@ -206,6 +227,7 @@ def run_hermes_stage(
         "hermes_exit_code": exit_code,
         "build_success": build_ok,
     }
+
 
 
 def run_trajectory(model: dict, scenario_id: str, rep: int, args, api_key: str):
