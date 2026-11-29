@@ -9,6 +9,7 @@ const { values: args } = parseArgs({
     output: { type: "string", default: "perf_report.json" },
     duration: { type: "string", default: "15" }, // detik interaksi scripted
     "override-glb": { type: "string" }, // isi path ref.glb untuk Standard Asset Mode
+    "require-glb": { type: "string" }, // Generated mode must load the expected asset, not the reference.
   },
 });
 
@@ -58,6 +59,14 @@ async function runProfiler() {
   }
 
   // 1. Ukur Loading Time (dari goto hingga isModelLoaded() === true)
+  let loadedExpectedGlb = false;
+  if (args["require-glb"]) {
+    page.on("response", (response) => {
+      if (response.ok() && new URL(response.url()).pathname.endsWith(`/${args["require-glb"]}`)) {
+        loadedExpectedGlb = true;
+      }
+    });
+  }
   const loadStart = performance.now();
   await page.goto(args.url, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(
@@ -65,6 +74,9 @@ async function runProfiler() {
     null,
     { timeout: 20_000 }
   );
+  if (args["require-glb"] && !loadedExpectedGlb) {
+    throw new Error(`Viewer loaded without requesting ${args["require-glb"]}`);
+  }
   const loadingTimeMs = performance.now() - loadStart;
 
   // Warmup 2 detik agar shader WebGL selesai compile & GC stabil

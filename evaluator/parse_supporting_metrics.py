@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shutil
 import sqlite3
@@ -31,6 +32,8 @@ FALLBACK_PRICING_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 # Pola regex untuk menangkap metrik dari stdout/stderr Hermes (fallback saja).
+RE_ANSI = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+RE_SESSION = re.compile(r"^[ \t]*Session:[ \t]+([A-Za-z0-9_-]+)[ \t]*$", re.MULTILINE)
 RE_INPUT_TOKENS = re.compile(
     r"(?:input|prompt)[_\s-]*tokens?\s*[:=]\s*([\d,]+)", re.IGNORECASE
 )
@@ -86,7 +89,7 @@ def _to_int(num_str: str) -> int:
 
 
 def _num(value: Any) -> float | None:
-    return value if isinstance(value, (int, float)) else None
+    return value if isinstance(value, (int, float)) and math.isfinite(value) else None
 
 
 # --------------------------------------------------------------------------- #
@@ -127,7 +130,10 @@ def _read_hermes_sessions(hermes_home: Path) -> list[dict[str, Any]]:
     if con is None:
         return []
     try:
-        cols = ", ".join(_SESSION_USAGE_COLUMNS)
+        available = {r["name"] for r in con.execute("PRAGMA table_info(sessions)")}
+        cols = ", ".join(column for column in _SESSION_USAGE_COLUMNS if column in available)
+        if "id" not in available:
+            return []
         rows = con.execute(f"SELECT {cols} FROM sessions").fetchall()
         return [dict(r) for r in rows]
     except sqlite3.Error:
@@ -185,6 +191,24 @@ def _match_stage_sessions(
             used.add(best_idx)
             matched[stage] = sessions[best_idx]
 
+    return matched
+
+
+def _resolve_stage_sessions(
+    sessions: list[dict[str, Any]], stages: dict[str, Any], logs_dir: Path
+) -> dict[str, dict[str, Any]]:
+    # Match exact IDs first so timestamp matching cannot take a session with a known owner.
+    by_id = {s["id"]: s for s in sessions}
+    matched = {}
+    for stage in stages:
+        path = logs_dir / f"{stage}_stdout.log"
+        if path.is_file():
+            ids = RE_SESSION.findall(RE_ANSI.sub("", path.read_text(encoding="utf-8", errors="replace")))
+            if ids and ids[-1] in by_id:
+                matched[stage] = by_id.pop(ids[-1])
+    matched.update(_match_stage_sessions(list(by_id.values()), {
+        stage: meta for stage, meta in stages.items() if stage not in matched
+    }))
     return matched
 
 
@@ -350,6 +374,9 @@ def parse_stage_logs(
     if stderr_path.exists():
         text += stderr_path.read_text(encoding="utf-8", errors="replace")
 
+    # Strip terminal formatting before matching log fields.
+    text = RE_ANSI.sub("", text)
+
     # --- Token & biaya: prioritas state.db, log hanya fallback ---
     sess = _session_metrics(session) if session else {}
 
@@ -372,7 +399,7 @@ def parse_stage_logs(
 
     # --- Tool calls: pakai hitungan sesi (lengkap); regex log hanya jika sesi kosong ---
     tool_calls = sess.get("tool_calls")
-    if not tool_calls:
+    if tool_calls is None:
         log_calls = len(RE_TOOL_CALL_LINE.findall(text))
         tool_calls = log_calls if log_calls > 0 else tool_calls
 
@@ -413,7 +440,7 @@ def parse_trajectory_supporting_metrics(traj_dir: Path) -> dict[str, dict[str, A
     stages = meta.get("stages", {})
 
     sessions = _read_hermes_sessions(traj_dir / "hermes_home")
-    stage_sessions = _match_stage_sessions(sessions, stages)
+    stage_sessions = _resolve_stage_sessions(sessions, stages, logs_dir)
 
     result: dict[str, dict[str, Any]] = {}
     for stage, stage_meta in stages.items():
@@ -434,10 +461,10 @@ def parse_trajectory_supporting_metrics(traj_dir: Path) -> dict[str, dict[str, A
         fb_sessions = _read_hermes_sessions(fb_home)
         fb_session = None
         if fb_sessions:
-            fb_session = _match_stage_sessions(
-                fb_sessions, {"v2_fallback": meta["v2_fallback"]}
+            fb_session = _resolve_stage_sessions(
+                fb_sessions, {"v2_fallback": meta["v2_fallback"]}, logs_dir
             ).get("v2_fallback")
-            if fb_session is None:
+            if fb_session is None and len(fb_sessions) == 1:
                 fb_session = fb_sessions[0]  # hanya ada satu sesi di home ini
         result["v2_fallback"] = parse_stage_logs(
             logs_dir, "v2_fallback", meta["v2_fallback"], model_slug, session=fb_session

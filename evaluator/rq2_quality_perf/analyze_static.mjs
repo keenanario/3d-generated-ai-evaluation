@@ -8,7 +8,7 @@ const { values: args } = parseArgs({
   options: {
     "project-dir": { type: "string", required: true },
     "project-key": { type: "string", required: true }, // misal: canonical_s1_v1
-    "sonar-url": { type: "string", default: "http://localhost:9000" },
+    "sonar-url": { type: "string", default: process.env.SONAR_HOST_URL || "http://localhost:9000" },
     "sonar-token": { type: "string", default: process.env.SONAR_TOKEN || "" },
     output: { type: "string", default: "static_report.json" },
   },
@@ -132,9 +132,8 @@ async function runSonarQube(projectDir, projectKey, sonarUrl, sonarToken) {
       `-Dsonar.sources=src`,
       `-Dsonar.exclusions=**/*.d.ts,**/*.test.ts,**/*.spec.ts`,
       `-Dsonar.host.url=${sonarUrl}`,
-      `-Dsonar.token=${sonarToken}`,
     ],
-    { cwd: projectDir, stdio: "inherit" }
+    { cwd: projectDir, stdio: "inherit", env: { ...process.env, SONAR_TOKEN: sonarToken } }
   );
 
   // Baca ceTaskId dari .scannerwork/report-task.txt lalu tunggu selesai
@@ -145,16 +144,24 @@ async function runSonarQube(projectDir, projectKey, sonarUrl, sonarToken) {
   const authHeader = `Basic ${Buffer.from(`${sonarToken}:`).toString("base64")}`;
 
   if (ceTaskUrl) {
+    let complete = false;
     for (let i = 0; i < 40; i++) {
       const res = await fetch(ceTaskUrl, { headers: { Authorization: authHeader } });
       const data = await res.json();
       const status = data.task?.status;
-      if (status === "SUCCESS") break;
+      if (!res.ok) throw new Error(`SonarQube task API returned HTTP ${res.status}`);
+      if (status === "SUCCESS") {
+        complete = true;
+        break;
+      }
       if (status === "FAILED" || status === "CANCELED") {
         throw new Error(`SonarQube background task ${status}`);
       }
       await new Promise((r) => setTimeout(r, 1500));
     }
+    if (!complete) throw new Error("SonarQube analysis did not finish before the timeout");
+  } else {
+    throw new Error("SonarScanner did not report a background task URL");
   }
 
   // Query metrik final dari SonarQube Web API
@@ -165,22 +172,25 @@ async function runSonarQube(projectDir, projectKey, sonarUrl, sonarToken) {
 
   const mRes = await fetch(measureUrl, { headers: { Authorization: authHeader } });
   const mData = await mRes.json();
+  if (!mRes.ok || !Array.isArray(mData.component?.measures)) {
+    throw new Error(`SonarQube did not return measures (HTTP ${mRes.status})`);
+  }
   const map = {};
-  for (const m of mData.component?.measures ?? []) {
-    map[m.metric] = Number(m.value);
+  for (const m of mData.component.measures) {
+    if (m.value != null && Number.isFinite(Number(m.value))) map[m.metric] = Number(m.value);
   }
 
-  const ncloc = map.ncloc ?? 0;
-  const codeSmells = map.code_smells ?? 0;
-  const codeSmellDensity = ncloc > 0 ? (codeSmells / ncloc) * 1000 : null;
+  const ncloc = map.ncloc ?? null;
+  const codeSmells = map.code_smells ?? null;
+  const codeSmellDensity = ncloc > 0 && codeSmells !== null ? (codeSmells / ncloc) * 1000 : null;
 
   return {
     ncloc,
     code_smells: codeSmells,
     code_smell_density: codeSmellDensity !== null ? Number(codeSmellDensity.toFixed(2)) : null,
-    code_duplication_pct: map.duplicated_lines_density ?? 0,
-    sonar_total_complexity: map.complexity ?? 0,
-    sonar_cognitive_complexity: map.cognitive_complexity ?? 0,
+    code_duplication_pct: map.duplicated_lines_density ?? null,
+    sonar_total_complexity: map.complexity ?? null,
+    sonar_cognitive_complexity: map.cognitive_complexity ?? null,
   };
 }
 
@@ -189,12 +199,14 @@ async function main() {
   const srcDir = path.join(projectDir, "src");
 
   const astMetrics = analyzeAstComplexity(srcDir);
-  const sonarMetrics = await runSonarQube(
-    projectDir,
-    args["project-key"],
-    args["sonar-url"],
-    args["sonar-token"]
-  );
+  let sonarMetrics = {};
+  try {
+    sonarMetrics = await runSonarQube(
+      projectDir, args["project-key"], args["sonar-url"], args["sonar-token"]
+    );
+  } catch (err) {
+    sonarMetrics = { sonar_error: err.message };
+  }
 
   const report = {
     project_key: args["project-key"],

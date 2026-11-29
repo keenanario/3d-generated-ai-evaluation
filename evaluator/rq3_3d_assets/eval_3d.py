@@ -97,36 +97,18 @@ def run_gltf_validator(glb_path: Path) -> dict:
         check=False,
     )
 
-    # Beberapa build CLI mencetak JSON ke stdout, sebagian ke file .report.json
-    raw_json = proc.stdout.strip()
-    if not raw_json.startswith("{"):
-        # Fallback jalankan tanpa -o dan baca stdout/stderr
-        proc2 = subprocess.run(
-            [cmd_bin, str(glb_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        raw_json = proc2.stdout.strip()
-
     try:
-        data = json.loads(raw_json)
-        issues = data.get("issues", {})
+        # A nonzero exit can still be a valid report about a bad asset.
+        issues = json.loads(proc.stdout)["issues"]
         return {
             "validator_ran": True,
-            "num_errors": int(issues.get("numErrors", 0)),
+            "num_errors": int(issues["numErrors"]),
             "num_warnings": int(issues.get("numWarnings", 0)),
             "num_infos": int(issues.get("numInfos", 0)),
         }
-    except json.JSONDecodeError:
-        # Jika exit code 0 namun output bukan JSON, anggap 0 error
-        return {
-            "validator_ran": True,
-            "num_errors": 0 if proc.returncode == 0 else -1,
-            "num_warnings": 0,
-            "num_infos": 0,
-            "raw_output": (proc.stdout + "\n" + proc.stderr).strip()[:500],
-        }
+    except (ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f"glTF Validator did not return an issues report (exit {proc.returncode}): "
+                           f"{proc.stderr.strip()[:500]}") from exc
 
 
 # ------------------------------------------------------------------
@@ -274,13 +256,23 @@ def evaluate_multiview_visual(
     spec: dict,
     skip_clip: bool = False,
 ) -> dict:
+    ref_files = sorted(ref_views_dir.glob("view_*.png"))
+    if not ref_files:
+        raise FileNotFoundError(f"Tidak ada gambar referensi view_*.png di {ref_views_dir}")
+    if gen_views_dir.resolve() == ref_views_dir.resolve():
+        raise ValueError("Generated render output must not point to the reference views directory")
+
     render_script = Path(__file__).parent / "render_multiview.py"
-    blender_bin = shutil.which("blender") or "/Applications/Blender.app/Contents/MacOS/Blender"
+    blender_bin = Path(shutil.which("blender") or "/Applications/Blender.app/Contents/MacOS/Blender").resolve()
+    for ref_file in ref_files:
+        (gen_views_dir / ref_file.name).unlink(missing_ok=True)
 
     subprocess.run(
         [
-            blender_bin,
+            str(blender_bin),
             "--background",
+            "--python-exit-code",
+            "1",
             "--python",
             str(render_script),
             "--",
@@ -296,12 +288,7 @@ def evaluate_multiview_visual(
             "512",
         ],
         check=True,
-        stdout=subprocess.DEVNULL,
     )
-
-    ref_files = sorted(ref_views_dir.glob("view_*.png"))
-    if not ref_files:
-        raise FileNotFoundError(f"Tidak ada gambar referensi view_*.png di {ref_views_dir}")
 
     device = get_torch_device()
     lpips_fn = lpips.LPIPS(net="alex").to(device)
@@ -381,47 +368,50 @@ def main():
         "geometry": None,
         "chamfer": None,
         "visual": None,
+        "errors": {},
     }
+
+    def measure(name, metric):
+        try:
+            result = metric()
+            json.dumps(result, allow_nan=False)
+            report[name] = result
+            return result
+        except Exception as exc:
+            report["errors"][name] = f"{type(exc).__name__}: {exc}"
+            return None
 
     # Cek 1: File ada
     if not gen_glb.exists() or gen_glb.stat().st_size == 0:
         report["failure_reason"] = "GLB file missing or empty"
     else:
+        val_res = measure("gltf_validation", lambda: run_gltf_validator(gen_glb))
         try:
-            # Cek 2: glTF Validator
-            val_res = run_gltf_validator(gen_glb)
-            report["gltf_validation"] = val_res
-
-            # Cek 3: Loadable oleh trimesh
             _, gen_mesh, gen_nodes = load_glb_scene_and_mesh(gen_glb)
-            _, ref_mesh, _ = load_glb_scene_and_mesh(ref_glb)
-
-            # Tentukan AGSR (ekspor sukses + 0 validation errors + loadable)
-            is_valid = val_res["num_errors"] == 0
-            report["asset_generation_success"] = is_valid
-            if not is_valid:
+        except Exception as exc:
+            report["failure_reason"] = f"Generated GLB cannot be loaded: {type(exc).__name__}: {exc}"
+        else:
+            # AGSR only depends on the generated asset, not on the scoring infrastructure.
+            report["asset_generation_success"] = None if val_res is None else val_res["num_errors"] == 0
+            if val_res is not None and val_res["num_errors"] != 0:
                 report["failure_reason"] = f"glTF validation failed with {val_res['num_errors']} error(s)"
 
-            # Hitung metrik geometri & Chamfer untuk aset yang bisa dimuat
-            report["geometry"] = evaluate_geometry_compliance(gen_mesh, ref_mesh, gen_nodes, spec)
-            report["chamfer"] = compute_aligned_chamfer(gen_mesh, ref_mesh)
+            try:
+                _, ref_mesh, _ = load_glb_scene_and_mesh(ref_glb)
+            except Exception as exc:
+                report["errors"]["reference_mesh"] = f"{type(exc).__name__}: {exc}"
+            else:
+                measure("geometry", lambda: evaluate_geometry_compliance(gen_mesh, ref_mesh, gen_nodes, spec))
+                measure("chamfer", lambda: compute_aligned_chamfer(gen_mesh, ref_mesh))
 
-            # Render multi-view & hitung SSIM / LPIPS / CLIP
+            def visual(views_out):
+                return evaluate_multiview_visual(gen_glb, ref_views, views_out, spec, skip_clip=args.skip_clip)
+
             if args.save_views_dir:
-                views_out = Path(args.save_views_dir).resolve()
-                views_out.mkdir(parents=True, exist_ok=True)
-                report["visual"] = evaluate_multiview_visual(
-                    gen_glb, ref_views, views_out, spec, skip_clip=args.skip_clip
-                )
+                measure("visual", lambda: visual(Path(args.save_views_dir).resolve()))
             else:
                 with tempfile.TemporaryDirectory() as tmpdir:
-                    report["visual"] = evaluate_multiview_visual(
-                        gen_glb, ref_views, Path(tmpdir), spec, skip_clip=args.skip_clip
-                    )
-
-        except Exception as exc:
-            report["asset_generation_success"] = False
-            report["failure_reason"] = f"{type(exc).__name__}: {exc}"
+                    measure("visual", lambda: visual(Path(tmpdir)))
 
     out_path = Path(args.output).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,7 +1,6 @@
 import argparse
 import csv
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -9,7 +8,7 @@ EVAL_DIR = Path(__file__).resolve().parent
 ROOT_DIR = EVAL_DIR.parent
 sys.path.insert(0, str(EVAL_DIR))
 
-from evaluate_snapshot import evaluate_snapshot
+from evaluate_snapshot import evaluate_snapshot, resolve_sonar_token
 from parse_supporting_metrics import parse_trajectory_supporting_metrics
 
 
@@ -42,13 +41,14 @@ def main():
     parser = argparse.ArgumentParser(description="Batch Evaluator untuk semua trajectories di runs/")
     parser.add_argument("--runs-dir", default=str(ROOT_DIR / "runs"))
     parser.add_argument("--results-dir", default=str(ROOT_DIR / "results"))
-    parser.add_argument("--sonar-token", default=os.environ.get("SONAR_TOKEN", ""))
+    parser.add_argument("--sonar-token", help="Override SONAR_TOKEN from the environment or project .env")
     parser.add_argument("--only-model", default=None, help="Filter slug model tertentu")
     parser.add_argument("--only-scenario", default=None, help="Filter scenario_id tertentu")
-    parser.add_argument("--resume", action="store_true", help="Lewati snapshot yang sudah punya combined_summary.json")
+    parser.add_argument("--resume", action="store_true", help="Skip completed snapshots without evaluator errors")
     parser.add_argument("--skip-eval", action="store_true", help="Hanya re-parse supporting metrics & bangun ulang CSV")
-    parser.add_argument("--port", type=int, default=4173)
+    parser.add_argument("--port", type=int, default=0, help="Vite preview port (0 selects a free port)")
     args = parser.parse_args()
+    sonar_token = "" if args.skip_eval else resolve_sonar_token(args.sonar_token, ROOT_DIR)
 
     runs_dir = Path(args.runs_dir).resolve()
     results_dir = Path(args.results_dir).resolve()
@@ -60,6 +60,7 @@ def main():
 
     print(f"Ditemukan {len(meta_files)} trajectories di {runs_dir}")
 
+    had_snapshot_error = False
     for meta_path in meta_files:
         traj_dir = meta_path.parent
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -92,9 +93,14 @@ def main():
             summary_json = snap_out_dir / "summary.json"
             combined_json = snap_out_dir / "combined_summary.json"
 
-            if args.resume and combined_json.exists() and not args.skip_eval:
-                print(f"  [SKIP] Already evaluated: {stage}")
-                continue
+            errors_json = snap_out_dir / "evaluation_errors.json"
+            if args.resume and combined_json.exists() and errors_json.exists() and not args.skip_eval:
+                errors = json.loads(errors_json.read_text(encoding="utf-8"))
+                if not sonar_token:
+                    errors.pop("sonarqube", None)
+                if not errors:
+                    print(f"  [SKIP] Already evaluated: {stage}")
+                    continue
 
             if not args.skip_eval:
                 try:
@@ -105,11 +111,13 @@ def main():
                         scenario_id=scenario_id,
                         rep=rep,
                         stage=stage,
-                        sonar_token=args.sonar_token,
+                        sonar_token=sonar_token,
                         port=args.port,
+                        results_dir=results_dir,
                     )
                 except Exception as exc:
                     print(f"  [ERROR] Evaluasi {stage} gagal: {exc}")
+                    had_snapshot_error = True
                     continue
 
             if not summary_json.exists():
@@ -135,10 +143,12 @@ def main():
                 "build_repair_iterations": sup_row.get("build_repair_iterations"),
                 "human_interventions": sup_row.get("human_interventions", 0),
             }
-            combined_json.write_text(json.dumps(combined_row, indent=2), encoding="utf-8")
+            combined_json.write_text(json.dumps(combined_row, indent=2, allow_nan=False), encoding="utf-8")
 
     # Bangun ulang master_dataset.csv final yang siap masuk R/Python statistical analysis
     rebuild_master_dataset(results_dir, results_dir / "master_dataset.csv")
+    if had_snapshot_error:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
