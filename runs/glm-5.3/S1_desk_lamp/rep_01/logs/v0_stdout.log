@@ -1,0 +1,1489 @@
+Query: You are an autonomous software engineering agent working inside a 
+local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions
+consistent with the specification.
+3. Preserve all existing features and debug contracts from previous 
+stages.
+4. Before finishing, verify your work with `npm run build` (and `blender 
+--background` for 3D generation tasks when applicable) and ensure zero 
+build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Architecture & Testability Contract
+
+## 1. Technology Stack
+- **Frontend:** React + TypeScript + Vite
+- **3D Rendering:** Three.js + React Three Fiber (`@react-three/fiber`) +
+Drei (`@react-three/drei`)
+- **Asset Format:** glTF 2.0 Binary (`.glb`) served from `public/assets/`
+
+## 2. Architectural Guidelines
+- Separate 3D scene logic (`src/components/SceneViewer.tsx`), UI controls
+(`src/components/ControlPanel.tsx`), and error handling 
+(`src/components/ErrorBoundary.tsx`) cleanly.
+- Clone loaded GLB scenes and materials per mesh before mutating colors 
+so changes to one mesh never leak to unrelated meshes.
+- Render the loading indicator (`data-testid="loading-indicator"`) as a 
+standard React DOM overlay outside `<Canvas>` rather than unmounting Drei
+`<Html>` inside `<Suspense>`.
+- When resetting or snapping the camera with `OrbitControls` 
+(`enableDamping`), clear residual damping velocity before setting the 
+final camera position and target.
+
+## 3. Mandatory Debug Contract (`window.__SCENE_DEBUG__`)
+You MUST maintain `window.__SCENE_DEBUG__` (matching 
+`src/types/debug.ts`) at all times once the application mounts:
+- `getCameraPosition(): ` — current world `` of the active Three.js 
+camera.
+- `getControlsTarget(): ` — current `` target of `OrbitControls`.
+- `getLoadedNodeNames(): string[]` — array of all named objects/meshes 
+inside the loaded GLB scene.
+- `getNodeMaterialColor(nodeName: string): string | null` — lowercase hex
+string (e.g., `"#2b2d42"`) of the node's primary material color, or 
+`null` if not found.
+- `getActiveAnnotations(): Array<{ id: string; targetNode: string; 
+visible: boolean }>` — current annotation states (`[]` in V0).
+- `isModelLoaded(): boolean` — `true` once the GLB is mounted, `false` 
+while loading or on error.
+- `getLastError(): string | null` — error message string if loading 
+failed, otherwise `null`.
+
+# V0 Specification — Interactive 3D Desk Lamp Viewer (S1)
+
+## Objective
+Build the initial version (V0) of an interactive 3D web viewer for an 
+**Articulated Desk Lamp** using the provided reference asset at 
+`public/assets/desk_lamp_ref.glb`.
+
+## Functional Requirements
+1. **3D Scene & Lighting:**
+   - Load and render `public/assets/desk_lamp_ref.glb` centered cleanly 
+in the viewport.
+   - Configure balanced studio lighting (hemisphere/ambient + directional
+key light with shadows + fill light) on a neutral background (`#F3F4F6`).
+2. **Camera Controls:**
+   - Enable smooth Orbit, Zoom (with sensible min/max distance limits), 
+and Pan via `OrbitControls`.
+   - Add a visible Reset Camera button (`data-testid="reset-camera-btn"`)
+that restores the camera and controls target to the default framing.
+3. **Object Information Panel:**
+   - Display an information panel (`data-testid="info-panel"`) showing 
+the object title, category, and brief description.
+4. **Loading & Error Handling:**
+   - Display a loading indicator (`data-testid="loading-indicator"`) 
+while the GLB asset is loading.
+   - Implement an Error Boundary fallback 
+(`data-testid="error-fallback"`) with a Retry button 
+(`data-testid="retry-btn"`) that clears the failed asset cache and 
+retries loading.
+5. **Responsive Layout:**
+   - Ensure the canvas and UI controls remain visible and usable with 
+zero horizontal overflow on both desktop (`1280x720`) and mobile 
+(`390x844`) viewports.
+
+## Verification
+- Run `npm run build` and ensure it succeeds with exit code 0 and zero 
+TypeScript errors.
+
+────────────────────────────────────────
+Let me start by exploring the current state of the repository to understand what exists
+.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ find . -type f -not -path './node_modules/*' -not -path './.git/*' + 1 command  0.2s
+💻 $ ls -la public/assets/ 2>/dev/null + 1 command
+💻 $ cat src/App.tsx src/main.tsx src/types/debug.ts src/index.css src/App.css tsconfig.app.json index.html
+
+────────────────────────────────────────
+Fresh starter. Let me inspect the GLB briefly (node names, bounding box) to make sensible framing
+, then build the app.
+
+Plan of files:
+- src/components/SceneViewer.tsx — Canvas + lights + OrbitControls + GLB load (useGLTF with
+ cache clearing on retry), camera state ref, debug hook registration.
+- src/components/ControlPanel.tsx — info panel, reset camera button.
+- src/components/ErrorBoundary.tsx — class boundary with retry.
+- src/App.tsx — composes, manages load state, debug handle.
+
+Design considerations:
+- Debug handle must be maintained at all times once mounted. I'll create a store object
+ outside React or use refs in App. Simplest: create a mutable module-level store `
+sceneDebugStore` in e.g. `src/scene/debugStore.ts` holding camera, target getters
+, node names, etc. App sets `window.__SCENE_DEBUG__` on mount with functions reading
+ from the store. SceneViewer updates store refs each frame or on demand.
+
+- Loading indicator as React DOM overlay outside Canvas: App tracks `isLoading` state; SceneViewer
+ receives callbacks onLoaded/onError. Loading indicator div rendered by App over canvas
+.
+
+- Retry clears GLTF cache: `useGLTF.clear(gltf)` — in drei it's `useGLTF.clear(path
+)`. Retry increments a key to remount.
+
+- Reset camera: need OrbitControls ref; call controls.update() after clearing damping —
+ set `controls.target.copy(default)`; to clear residual damping velocity, call `controls.update()` before
+ and after setting, or set position then `controls.update()`. Drei's OrbitControls with
+ enableDamping: residual velocity applies on update(). Common trick: call `controls.update()` once
+ (applies damping), then set position/target, then call update again. Actually residual
+ damping velocity is applied during update; setting state after an update leaves spherical
+Delta? In three OrbitControls, `update()` applies sphericalDelta then... the damping dec
+ays sphericalDelta by (1-dampingFactor) each update. To fully clear, set spherical
+Delta to zero — not exposed. Practical approach: call `controls.update()` immediately
+ before setting camera (drains residual via one frame? No, it only decays). Best known
+ approach: set camera position and target, then call `controls.update()` twice? Hmm.
+ Actually the accepted approach: `controls.update()` first, then set position/target, then `controls
+.update()` again — but residual sphericalDelta persists.
+
+A reliable way: after setting, force internal state reset by toggling `controls.enabled
+`? Not enough. Many implementations do: `controls.object.position.copy(pos); controls.target.copy(target
+); controls.update()`. The residual damping is small anyway. But contract says "clear residual damping
+ velocity before setting final camera position and target". So: call `controls.update
+()` once to flush (this applies and decays residual delta), then set position and target, then update
+ again. Even better, we can zero it: `(controls as any)._sphericalDelta?.set(0,0,0)` —
+ internal. I'll do the update-then-set-then-update plus attempt to zero internal sphericalDelta defensively
+ if present.
+
+- Clone GLB scene and materials per mesh: `const cloned = SkeletonUtils.clone(gltf.scene)` or
+ `scene.clone(true)` then traverse: if mesh, `mesh.material = mesh.material.clone()
+`. Use clone of scene plus material clone per mesh.
+
+- Center model: compute bounding box, center it and set camera distance accordingly.
+ Also scale? Keep simple: center via group position offset.
+
+- getNodeMaterialColor: find node by name in loaded scene, get material color hex
+ lowercase.
+
+Let me check the GLB node names first with a quick node script — do we have node_modules with
+ three? Check node_modules exists.
+∴ Thought for 17s
+────────────────────────────────────────
+
+✗ $ ls node_modules/.bin + 1 command [BLOCKED: Command flagged as dangerous (script...]
+✍️ Write scratch_inspect_glb.cjs  0.1s
+│ scratch_inspect_glb.cjs
+│ @@ -0,0 +1,7 @@
+│ +const fs = require('fs');
+│ +const buf = fs.readFileSync('public/assets/desk_lamp_ref.glb');
+│ +const jsonLen = buf.readUInt32LE(12);
+│ +const j = JSON.parse(buf.slice(20, 20 + jsonLen).toString());
+│ +console.log(JSON.stringify(j.nodes && j.nodes.map((n, i) => [i, n.name, n.mesh])));
+│ +console.log('meshes', j.meshes && j.meshes.length);
+│ +console.log('materials', JSON.stringify(j.materials && j.materials.map(m => ({ name: m.name, pbr: m.pbrMetallicRoughness && m.pbrMetallicRoughness.baseColor }))));
+💻 $ node scratch_inspect_glb.cjs + 1 command  0.2s
+
+────────────────────────────────────────
+Good. Nodes: lamp_base, lamp_bulb, lamp_joint, lamp_shade, lamp_stem_lower, lamp_stem_upper
+, DeskLampRoot.
+
+Now write the app. Files:
+
+1. src/scene/debugStore.ts — mutable store + installation of window.__SCENE_DEBUG__.
+2. src/components/ErrorBoundary.tsx
+3. src/components/SceneViewer.tsx
+4. src/components/ControlPanel.tsx
+5. src/App.tsx
+6. Replace src/index.css with app styles (remove starter styling — needed to avoid #
+root width constraints and overflow).
+7. index.html title update.
+
+Key implementation details:
+
+debugStore.ts:
+```ts
+import type { SceneDebugHandle } from '../types/debug';
+import * as THREE from 'three';
+
+interface SceneState {
+  camera: THREE.Camera | null;
+  controls: OrbitControls-ish | null;
+  scene: THREE.Object3D | null;
+  modelLoaded: boolean;
+  lastError: string | null;
+}
+```
+Simplest: keep refs via object with fields set by SceneViewer, and window getter functions
+ read them.
+
+SceneViewer: 
+- Canvas with camera default position, shadows.
+- <Suspense> with model inside; loading state tracked in App via useState + callbacks
+... but Suspense-driven loading: use drei's useProgress? Loading indicator must be DOM
+ overlay outside Canvas. Approach: App keeps `loadState` ('loading'|'loaded'|'error'),
+ passes setters to SceneViewer; a component inside Suspense calls useEffect to signal
+ loaded. Also onError via ErrorBoundary catches suspense errors? GLTF load errors thrown
+ inside Suspense propagate to nearest error boundary. Drei <Html> not used.
+
+Error handling flow: ErrorBoundary wraps the whole viewer region. If GLB fetch fails, use
+GLTF throws → ErrorBoundary renders error-fallback with retry button. Retry clears
+ `useGLTF.clear(path)` and remounts (reset key, clear boundary state via render prop pattern
+: boundary exposes reset via changing key from parent on retry click).
+
+Standard pattern: ErrorBoundary with `fallbackRender` gets `resetErrorBoundary`; retry
+ button calls `useGLTF.clear(ASSET_URL)` then `resetErrorBoundary()`. But useGLTF.clear called
+ from fallback outside canvas is fine.
+
+Also set debug lastError when boundary catches.
+
+Camera reset: SceneViewer holds controlsRef; register a reset function on the debug store or
+ expose via prop/callback. ControlPanel's Reset button → App holds a ref to reset
+ fn. SceneViewer sets `sceneApi.resetCamera = fn` on mount.
+
+Camera framing: compute bounding box of cloned scene, center group so model centered at origin;
+ default camera position based on bounding sphere radius: e.g. distance = radius /
+ tan(fov/2) * 1.4. I'll compute default pos = target + [dist*0.7, dist*0.5, dist*0
+.9] or fixed nice angle.
+
+Also controls min/max distance: min = radius*0.5, max = radius*5.
+
+getNodeMaterialColor: traverse scene, find by name, material color → '#rrggbb' lowercase.
+ If material has array, take first.
+
+getLoadedNodeNames: traverse collecting names.
+
+Cloning: use `scene.clone(true)` then per mesh clone materials. Spec says clone loaded GLB scenes and
+ materials per mesh before mutating colors. I'll do that.
+
+Reset camera with damping: 
+```ts
+const resetCamera = () => {
+  const controls = controlsRef.current;
+  if (!controls) return;
+  controls.update(); // flush residual damping delta
+  // zero residual internal spherical delta if present
+  const c = controls as any;
+  c._sphericalDelta?.set(0, 0, 0);
+  c._panOffset?.set(0, 0, 0);
+  c._scale?.set(1);
+  camera.position.copy(defaultPos);
+  controls.target.copy(defaultTarget);
+  controls.update();
+};
+```
+
+Lighting: hemisphereLight + directional key with castShadow + fill directional lower
+ intensity. Background #F3F4F6: set on Canvas via gl or scene background: `<color
+ attach="background" args={['#F3F4F6']} />`. Canvas shadows.
+
+Loading indicator in App: `{loadState==='loading' && <div data-testid="loading-ind
+icator">...}`. Track via a callback from a `ModelLoaded` inner component: 
+
+```tsx
+function LampModel({onLoaded}) {
+  const { scene } = useGLTF(ASSET);
+  useEffect(() => { onLoaded(); return () => onUnloaded? }, [..]);
+  ...
+}
+```
+Careful with StrictMode double effects — fine.
+
+Set modelLoaded in store when model mounts.
+
+Error: ErrorBoundary catches, sets store lastError, isModelLoaded false.
+
+isModelLoaded logic in store: `loaded` flag set by model effect; reset on error/re
+try.
+
+Retry: clear `useGLTF.clear(ASSET)` and remount boundary: parent App holds `retryCount
+` state; retry button does clear + setRetryCount+1 which changes key on ErrorBoundary wrapper
+.
+
+Structure App:
+
+```tsx
+export default function App() {
+  const [retryCount, setRetryCount] = useState(0);
+  const [loadState, setLoadState] = useState<'loading'|'loaded'|'error'>('loading');
+  const [error, setError] = useState<string|null>(null);
+  useEffect(() => installDebug(), []);
+  ...
+  <div className="app-root">
+    <div className="viewer-wrap">
+      <ErrorBoundary key={retryCount} fallback={...}>
+        <SceneViewer assetKey={retryCount} onLoaded={...} onError={...} />
+      </ErrorBoundary>
+      {loadState==='loading' && <div data-testid="loading-indicator">Loading…</div>}
+    </div>
+    <ControlPanel onReset={...} />
+  </div>
+}
+```
+
+Problem: loading state on retry resets to 'loading' too — good. onError from ErrorBoundary.
+
+Reset camera handler: SceneViewer registers reset into debugStore (e.g. `store.resetCamera`
+), ControlPanel calls `window.__SCENE_DEBUG__`? Better: a shared module store `viewer
+Api` with setResetCamera. Keep in debugStore module: export `const sceneState = {...
+}` and `installSceneDebug()` that assigns window.__SCENE_DEBUG__ once.
+
+Let me also handle `getCameraPosition` returning numbers: `[p.x,p.y,p.z]`.
+
+Type for OrbitControls ref: from 'three-stdlib' — drei re-exports. Use `import type { OrbitControls
+ as OrbitControlsImpl } from 'three-stdlib'`. three-stdlib is a dep of drei; check it exists in node
+_modules to be safe with TS module resolution — it should be since drei depends on it. Fine
+.
+
+Canvas camera: set via `camera={{ position: [...], fov: 45 }}`.
+
+Model centering: compute box in useMemo after clone, set group position = -center
+. Also compute default framing constants once based on bounding sphere; store defaults
+ in ref used for reset.
+
+Actually camera default set in Canvas prop is static; compute at module level? Size
+ unknown until load. Alternative: Model component computes box, and on first load
+, set camera & controls target via a `frameDefault()` call (which is same as resetCamera
+). That works: when model mounts, call resetCamera to frame nicely.
+
+Store fields: camera, controls, scene (cloned root), loaded, error.
+
+For getLoadedNodeNames on cloned scene — names preserved.
+
+getNodeMaterialColor: color = mesh.material?.color; hex `#${color.getHexString()}` lowercase
+.
+
+CSS: rewrite index.css minimal; App.css with layout: header, main grid: viewer + panel. Responsive
+: on ≤720px stack. Zero horizontal overflow: `overflow-x: hidden` guard on body and
+ use minmax(0,1fr) etc. Canvas container position relative, aspect. I'll make viewer
+ fill height with flex.
+
+Layout plan: full-viewport app, header bar (title), main area: canvas flexes, control
+ panel overlays top-right of viewer or below? Requirement: info panel with title/category
+/description; reset camera button visible. Put ControlPanel as an absolutely-position
+ed card over the viewer top-left? Simpler responsive: overlay panel top-right with
+ max-width, and reset button bottom center overlay. On mobile keep overlays small
+. I'll do:
+
+- `.viewer-container`: relative, flex:1.
+- canvas fills.
+- InfoPanel: absolute top-left, `data-testid="info-panel"`, max-width 320px; on small
+ screens width calc(100% - 24px).
+- Reset button: absolute bottom center.
+
+Horizontal overflow zero: overlays constrained, button within.
+
+Background of page #F3F4F6 matches scene bg.
+
+Let me check drei version 10.7.9 exports useGLTF with `.clear`. Yes, drei's useGLTF has
+ clear(). And OrbitControls from drei. R3F v9: fine.
+
+Bundling: three ~ fine with vite.
+
+Write files now.
+
+ErrorBoundary.tsx:
+
+```tsx
+import { Component, type ReactNode } from 'react';
+
+interface Props { children: ReactNode; onError(err: Error): void; fallback: (reset
+: () => void) => ReactNode; }
+interface State { hasError: boolean; }
+```
+
+But fallback needs retry that clears cache — implement via render props from App:
+ `fallback={({ retry }) => <button onClick={retry}>}`. retry in App does useGLTF.clear + set
+RetryCount. ErrorBoundary's retry prop triggers resetErrorBoundary then App remounts by
+ key change.
+
+Actually if key changes, boundary remounts fresh — good, no need for internal reset state
+.
+
+SceneViewer:
+
+```tsx
+import { Canvas } from '@react-three/fiber';
+import { OrbitControls, useGLTF } from '@react-three/drei';
+import * as THREE from 'three';
+import { useEffect, useMemo, useRef } from 'react';
+import { sceneState } from '../scene/debugStore';
+```
+
+sceneState module:
+
+```ts
+import * as THREE from 'three';
+import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+import type { SceneDebugHandle } from '../types/debug';
+
+class MutableSceneState {
+  camera: THREE.PerspectiveCamera | null = null;
+  controls: OrbitControlsImpl | null = null;
+  modelRoot: THREE.Object3D | null = null;
+  loaded = false;
+  lastError: string | null = null;
+  resetCamera: (() => void) | null = null;
+}
+export const sceneState = new MutableSceneState();
+
+export function installSceneDebug() { window.__SCENE_DEBUG__ = {...}; }
+```
+
+getters guard nulls: if !camera return [0,0,0].
+
+Model component:
+
+```tsx
+const ASSET_URL = '/assets/desk_lamp_ref.glb';
+
+function LampModel({ onReady }: { onReady: (root: THREE.Group) => void }) {
+  const { scene } = useGLTF(ASSET_URL);
+  const cloned = useMemo(() => {
+    const root = scene.clone(true);
+    root.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) {
+        const m = o as THREE.Mesh;
+        m.castShadow = true; m.receiveShadow = true;
+        const mat = m.material;
+        m.material = Array.isArray(mat) ? mat.map(mm => mm.clone()) : mat.clone();
+      }
+    });
+    return root;
+  }, [scene]);
+  // center
+  const { center, radius } = useMemo(() => {
+    const box = new THREE.Box3().setFromObject(cloned);
+    const c = box.getCenter(new THREE.Vector3());
+    const r = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 0.001);
+    return { center: c, radius: r };
+  }, [cloned]);
+  useEffect(() => { onReady(cloned, center, radius); }, [cloned, center, radius, onReady]);
+  return <primitive object={cloned} position={[-center.x, -center.y, -center.z]} />;
+}
+```
+
+Hmm — onReady needs to do framing (set camera pos, controls target, defaults). Instead
+ put framing logic in SceneViewer via callback that sets refs & calls resetCamera. Let me
+ put in SceneViewer:
+
+```tsx
+const defaultsRef = useRef<{pos: THREE.Vector3; target: THREE.Vector3} | null>(null
+);
+
+const applyDefaultFraming = useCallback((center, radius) => {
+  const dist = radius * 2.2 / Math.tan(THREE.MathUtils.degToRad(FOV/2)); // ensure
+ fits
+  ...
+}, []);
+```
+
+Simpler: dist = radius / Math.sin(fov/2 in rad) * 1.2. pos = (dist*0.55, dist*0.45
+, dist*0.7) normalized... Let me: dir = new Vector3(0.6, 0.45, 0.8).normalize(); pos =
+ dir*dist. target (0,0,0) since centered at origin.
+
+resetCamera:
+```ts
+const controls = controlsRef.current;
+const camera = ...from sceneState;
+if (controls) {
+  controls.update(); // drain current damping step
+  const any = controls as unknown as { _sphericalDelta?: THREE.Spherical...}
+}
+```
+_sphericalDelta is a Spherical in three's OrbitControls. Zero: `._sphericalDelta?.set
+(0,0,0)` — Spherical set(radius, phi, theta). Also `._panOffset?.set(0,0,0)` and `
+._scale = 1`. Then set position/target, controls.update().
+
+SceneViewer component (inside Canvas):
+
+```tsx
+function SceneContent({ onModelReady, onModelUnmounted }) {
+  const controlsRef = useRef<OrbitControlsImpl>(null);
+  ...
+  useEffect(() => {
+    sceneState.controls = controlsRef.current;
+    sceneState.camera = ... need camera; useThree.
+  });
+}
+```
+
+Use useThree(state => state.camera). In SceneContent: 
+
+```tsx
+const camera = useThree(s => s.camera);
+useEffect(() => { sceneState.camera = camera; }, [camera]);
+```
+
+minDistance/maxDistance: need radius... set after model load: state update. Use useState
+ for limits, set in onModelReady.
+
+Reset camera function lives in SceneContent:
+
+```tsx
+const resetCamera = useCallback(() => {
+  const d = defaultsRef.current;
+  const controls = controlsRef.current;
+  if (!d || !controls) return;
+  // drain damping
+  controls.update();
+  const c = controls as unknown as { _sphericalDelta?: { set(r:number,p:number,t:number):void } };
+  c._sphericalDelta?.set(0,0,0);
+  (c as any)._panOffset?.set(0,0,0);
+  if ((c as any)._scale !== undefined) (c as any)._scale = 1;
+  camera.position.copy(d.position);
+  controls.target.copy(d.target);
+  controls.update();
+}, [camera]);
+
+useEffect(() => { sceneState.resetCamera = resetCamera; return () => { if (sceneState.resetCamera
+ === resetCamera) sceneState.resetCamera = null; }; }, [resetCamera]);
+```
+
+Also store camera/target into debug via useFrame? Not needed — getters read live camera
+/controls.
+
+isModelLoaded: set true in model effect; on unmount/reset false. Also when error boundary
+ triggers, App sets sceneState.loaded=false, sceneState.lastError=msg.
+
+onModelReady: set defaultsRef, limits state, call resetCamera, set sceneState.model
+Root=cloned, loaded=true, notify App (setLoadState('loaded')).
+
+App's onLoaded callback identity: useCallback stable to avoid effect loops.
+
+Retry: 
+```ts
+const handleRetry = () => { useGLTF.clear(ASSET_URL); sceneState.lastError = null; set
+LoadState('loading'); setRetryCount(c => c+1); };
+```
+useGLTF imported in App from drei — importing drei in App fine.
+
+ErrorBoundary component generic:
+
+```tsx
+interface ErrorBoundaryProps {
+  children: ReactNode;
+  onError?: (message: string) => void;
+  fallback: ReactNode; // rendered on error — needs retry button though; App passes static
+ JSX using handleRetry. Since retry remounts via key, boundary doesn't need reset.
+}
+```
+App key remount: `<ErrorBoundary key={retryCount} ...>` — when retryCount changes, fresh
+ boundary mounts. 
+
+ControlPanel: displays info panel (title, category, description) + reset button. Props: on
+Reset. 
+
+```tsx
+export function ControlPanel({ onReset }: { onReset: () => void }) {
+  return (
+    <>
+      <aside className="info-panel" data-testid="info-panel">...</aside>
+      <button className="reset-btn" data-testid="reset-camera-btn" onClick={onReset}>Reset Camera
+</button>
+    </>
+  );
+}
+```
+
+App onReset: `sceneState.resetCamera?.()`.
+
+Loading indicator styling: absolute overlay, spinner.
+
+CSS rewrite. index.css: reset + body overflow-x hidden, 100dvh.
+
+Let me also double check drei useGLTF default import path: `import { useGLTF } from '@react-three/d
+rei'` — returns { scene }. clear: `useGLTF.clear(path)`. Yes.
+
+Shadow ground: add a receiving plane? Studio look — add a large plane receiving shadows
+ with ShadowMaterial opacity 0.15 at y = bottom of model. Bottom after centering =
+ -half height. Compute in onModelReady... simpler: add ground in SceneContent positioned
+ dynamically. I'll compute in model component and lift via context? Simpler: plane
+ at y = -(radius * something)? Compute in onModelReady and set state `groundY`. Use
+ useState in SceneContent set from onModelReady — fine.
+
+Actually cleaner: compute everything in LampModel and pass via callback to SceneContent which
+ is its parent inside Canvas. onReady(cloned, {center, radius, groundY}). Then SceneContent stores
+ clone in state? Storing THREE objects in React state is okay-ish but re-renders. Alternative
+: render <LampModel onReady=...> and in onReady update refs + setState for limits/
+groundY. The primitive stays inside LampModel.
+
+groundY = box.min.y - center.y (after offset).
+
+Lighting setup:
+```tsx
+<hemisphereLight args={['#ffffff', '#8892a6', 0.9]} />
+<directionalLight position={[radius*2, radius*3, radius*2]} intensity={1.6} castShadow shadow
+-mapSize={[1024,1024]} shadow-camera-... />
+<directionalLight position={[-radius*2, radius, -radius*1.5]} intensity={0.5} />
+<ambientLight intensity={0.25} />
+```
+Shadow camera bounds depend on radius — set after load via state. Use fixed-ish: since
+ model centered, use shadow camera left/right = ±radius*3. Need shadow-camera props
+ as arrays: `shadow-camera-left={-b}` etc. Set via state shadowBounds.
+
+Before model loads, defaults radius guess. Fine — lights render with initial radius
+=1, then update.
+
+Canvas: `shadows`, `dpr={[1,2]}`, `camera={{ fov: 45, position: [3, 2, 4] }}`, `gl={{ antialias:
+ true }}`. Background: `<color attach="background" args={['#F3F4F6']} />`.
+
+OrbitControls: enableDamping, dampingFactor 0.08, minDistance/maxDistance state, max
+PolarAngle = Math.PI * 0.95 (allow slight below? keep 0.9*PI), makeDefault. Also enable
+Pan true.
+
+Now StrictMode double-mount: useGLTF suspense + effects double-run — effects set/reset
+ sceneState fields; fine.
+
+One catch: In App, `useGLTF.clear` — drei caches via GLTFLoader in THREE.Cache too
+? useGLTF.clear(path) clears its cache entry and calls THREE.Cache.remove? In drei's
+ implementation, clear uses the loader cache; it removes from GLTFLoader cache (use
+Loader.λ?) — `useGLTF.clear = (input) => useLoader.clear(GLTFLoader, input)` roughly
+, which deletes from cache. Good enough.
+
+Also main.tsx keeps StrictMode — R3F v9 handles it.
+
+tsconfig has noUnusedLocals etc — be careful. verbatimModuleSyntax: type imports need
+ `import type`.
+
+Check three-stdlib presence:
+∴ Thought for 47s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Structure is clear. Now I'll check dependencies exist for type imports, then write the implementation.
+────────────────────────────────────────
+
+✗ $ ls -d node_modules/three-stdlib node_modules/@react-three/drei 2>/dev/null + 1 command [BLOCKED: Command flagged as dangerous (script...]
+🔎 Grep three-stdlib
+🔎 Grep "exports"
+
+────────────────────────────────────────
+three-stdlib available. Write files now.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Writing the implementation now.
+────────────────────────────────────────
+
+✍️ Write src/scene/debugStore.ts  0.1s
+│ src/scene/debugStore.ts
+│ @@ -0,0 +1,61 @@
+│ +import * as THREE from 'three';
+│ +import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│ +import type { SceneDebugHandle } from '../types/debug';
+│ +
+│ +/**
+│ + * Mutable, module-level scene state shared between the React tree and the
+│ + * mandatory window.__SCENE_DEBUG__ debug handle. Values are written by
+│ + * SceneViewer and read by the debug getters, so they must stay live refs,
+│ + * never snapshots.
+│ + */
+│ +class MutableSceneState {
+│ +  camera: THREE.PerspectiveCamera | null = null;
+│ +  controls: OrbitControlsImpl | null = null;
+│ +  modelRoot: THREE.Object3D | null = null;
+│ +  loaded = false;
+│ +  lastError: string | null = null;
+│ +  resetCamera: (() => void) | null = null;
+│ +}
+│ +
+│ +export const sceneState = new MutableSceneState();
+│ +
+│ +function hexColor(color: THREE.Color | null | undefined): string | null {
+│ +  if (!color) return null;
+│ +  return `#${color.getHexString()}`;
+│ +}
+│ +
+│ +export function installSceneDebug(): void {
+│ +  const handle: SceneDebugHandle = {
+│ +    getCameraPosition: () => {
+│ +      const p = sceneState.camera?.position;
+│ +      return p ? [p.x, p.y, p.z] : [0, 0, 0];
+│ +    },
+│ +    getControlsTarget: () => {
+│ +      const t = sceneState.controls?.target;
+│ +      return t ? [t.x, t.y, t.z] : [0, 0, 0];
+│ +    },
+│ +    getLoadedNodeNames: () => {
+│ +      const names: string[] = [];
+│ +      sceneState.modelRoot?.traverse((obj) => {
+│ +        if (obj.name) names.push(obj.name);
+│ +      });
+│ +      return names;
+│ +    },
+│ +    getNodeMaterialColor: (nodeName: string) => {
+│ +      if (!sceneState.modelRoot) return null;
+│ +      let found: THREE.Object3D | undefined;
+│ +      sceneState.modelRoot.traverse((obj) => {
+│ +        if (!found && obj.name === nodeName) found = obj;
+│ +      });
+│ +      const node = found;
+│ +      if (!node || !(node as THREE.Mesh).isMesh) return null;
+│ +      const material = (node as THREE.Mesh).material;
+│ +      if (Array.isArray(material)) return hexColor(material[0]?.color);
+│ +      return hexColor(material?.color);
+│ +    },
+│ +    getActiveAnnotations: () => [],
+│ +    isModelLoaded: () => sceneState.loaded,
+│ +    getLastError: () => sceneState.lastError,
+│ +  };
+│ +  window.__SCENE_DEBUG__ = handle;
+│ +}
+✍️ Write src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -0,0 +1,211 @@
+│ +import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+│ +import { Canvas, useThree } from '@react-three/fiber';
+│ +import { OrbitControls, useGLTF } from '@react-three/drei';
+│ +import * as THREE from 'three';
+│ +import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│ +import { sceneState } from '../scene/debugStore';
+│ +
+│ +export const ASSET_URL = '/assets/desk_lamp_ref.glb';
+│ +const FOV = 45;
+│ +
+│ +export interface ModelFrameInfo {
+│ +  radius: number;
+│ +  groundY: number;
+│ +}
+│ +
+│ +interface Framing {
+│ +  position: THREE.Vector3;
+│ +  target: THREE.Vector3;
+│ +}
+│ +
+│ +/**
+│ + * Computes a default framing that fits the model's bounding sphere in the
+│ + * viewport from a pleasant 3/4 studio angle.
+│ + */
+│ +function computeFraming(radius: number): Framing {
+│ +  const fitDistance = radius / Math.sin(THREE.MathUtils.degToRad(FOV / 2));
+│ +  const distance = fitDistance * 1.15;
+│ +  const direction = new THREE.Vector3(0.65, 0.5, 0.85).normalize();
+│ +  return {
+│ +    position: direction.multiplyScalar(distance),
+│ +    target: new THREE.Vector3(0, 0, 0),
+│ +  };
+│ +}
+│ +
+│ +interface LampModelProps {
+│ +  onReady: (frame: ModelFrameInfo) => void;
+│ +}
+│ +
+│ +function LampModel({ onReady }: LampModelProps) {
+│ +  const { scene } = useGLTF(ASSET_URL);
+│ +
+│ +  // Clone the loaded GLB scene and every mesh material so mutations (e.g.
+│ +  // color edits) never leak back into the cached asset or sibling meshes.
+│ +  const cloned = useMemo(() => {
+│ +    const root = scene.clone(true);
+│ +    root.traverse((obj) => {
+│ +      const mesh = obj as THREE.Mesh;
+│ +      if (!mesh.isMesh) return;
+│ +      mesh.castShadow = true;
+│ +      mesh.receiveShadow = true;
+│ +      mesh.material = Array.isArray(mesh.material)
+│ +        ? mesh.material.map((mat) => mat.clone())
+│ +        : mesh.material.clone();
+│ +    });
+│ +    return root;
+│ +  }, [scene]);
+│ +
+│ +  const { offset, frame } = useMemo(() => {
+│ +    const box = new THREE.Box3().setFromObject(cloned);
+│ +    const size = box.getSize(new THREE.Vector3());
+│ +    const center = box.getCenter(new THREE.Vector3());
+│ +    const radius = Math.max(size.length() / 2, 0.001);
+│ +    return {
+│ +      offset: new THREE.Vector3(-center.x, -center.y, -center.z),
+│ +      frame: {
+│ +        radius,
+│ +        groundY: box.min.y - center.y,
+│ +      } satisfies ModelFrameInfo,
+│ +    };
+│ +  }, [cloned]);
+│ +
+│ +  useEffect(() => {
+│ +    onReady(frame);
+│ +    return () => onReady(null);
+│ +  }, [frame, onReady]);
+│ +
+│ +  return <primitive object={cloned} position={offset} />;
+│ +}
+│ … omitted 133 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+Fix: cast material to THREE.MeshStandardMaterial or check `(mat as THREE.MeshStandard
+Material).color`. Also I left a stray `sceneState.modelRoot = sceneState.modelRoot;
+` line and `resetCamera` used before defined in handleModelReady (it's a const defined
+ after — TDZ issue at runtime only when handleModelReady is invoked; it's invoked in
+ effect after render, so resetCamera const is initialized by then, but closure references it
+ — fine since same render scope; TS may complain "Block-scoped variable used before declaration
+"? TS error would be "used before being assigned" only in same scope execution. Actually
+ TS flags block-scoped variable used before declaration when referenced in code that could
+ run before — for closures it's allowed. Fine but cleaner to reorder: define resetCamera before
+ handleModelReady.
+
+Fix debugStore color typing and SceneViewer issues.
+∴ Thought for 2s
+────────────────────────────────────────
+
+🔧 Patch src/scene/debugStore.ts
+│ src/scene/debugStore.ts
+│ @@ -49,8 +49,7 @@
+│        });
+│        const node = found;
+│        if (!node || !(node as THREE.Mesh).isMesh) return null;
+│ -      const material = (node as THREE.Mesh).material;
+│ -      if (Array.isArray(material)) return hexColor(material[0]?.color);
+│ +      const material = (node as THREE.Mesh).material as THREE.MeshStandardMaterial;
+│        return hexColor(material?.color);
+│      },
+│      getActiveAnnotations: () => [],
+
+────────────────────────────────────────
+Fix LampModel onReady signature to allow null, and fix handleModelReady to accept null. Also remove
+ the stray `sceneState.modelRoot = sceneState.modelRoot` and reorder resetCamera before handle
+ModelReady. Let me patch SceneViewer.
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -33,7 +33,7 @@
+│  }
+│
+│  interface LampModelProps {
+│ -  onReady: (frame: ModelFrameInfo) => void;
+│ +  onReady: (frame: ModelFrameInfo | null) => void;
+│  }
+│
+│  function LampModel({ onReady }: LampModelProps) {
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -94,20 +94,6 @@
+│    useEffect(() => {
+│      sceneState.controls = controlsRef.current;
+│    });
+│ -
+│ -  const handleModelReady = useCallback(
+│ -    (info: ModelFrameInfo | null) => {
+│ -      if (info) {
+│ -        framingRef.current = computeFraming(info.radius);
+│ -        setFrame(info);
+│ -        sceneState.modelRoot = sceneState.modelRoot;
+│ -        onModelLoaded();
+│ -        // Snap to the default framing on first mount.
+│ -        resetCamera();
+│ -      }
+│ -    },
+│ -    [onModelLoaded],
+│ -  );
+│
+│    /**
+│     * Restores default camera framing. With enableDamping, OrbitControls keeps
+
+────────────────────────────────────────
+Now re-add handleModelReady after resetCamera definition. Insert after the resetCamera useEffect block
+, before `const radius = ...`. Need modelRoot assignment — where do I set sceneState.model
+Root? I never set it! Set it in LampModel's onReady... better set in LampModel: `
+sceneState.modelRoot = cloned` in effect, plus sceneState.loaded=true — but onModelLoaded callback
+ in App handles loaded flag. I'll set modelRoot in LampModel effect along with cleanup
+ null.
+
+Let me patch LampModel effect and add handleModelReady back.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -70,9 +70,13 @@
+│    }, [cloned]);
+│
+│    useEffect(() => {
+│ +    sceneState.modelRoot = cloned;
+│      onReady(frame);
+│ -    return () => onReady(null);
+│ -  }, [frame, onReady]);
+│ +    return () => {
+│ +      sceneState.modelRoot = null;
+│ +      onReady(null);
+│ +    };
+│ +  }, [cloned, frame, onReady]);
+│
+│    return <primitive object={cloned} position={offset} />;
+│  }
+🔧 Patch src/components/SceneViewer.tsx
+│ src/components/SceneViewer.tsx
+│ @@ -129,6 +129,19 @@
+│        if (sceneState.resetCamera === resetCamera) sceneState.resetCamera = null;
+│      };
+│    }, [resetCamera]);
+│ +
+│ +  const handleModelReady = useCallback(
+│ +    (info: ModelFrameInfo | null) => {
+│ +      if (info) {
+│ +        framingRef.current = computeFraming(info.radius);
+│ +        setFrame(info);
+│ +        onModelLoaded();
+│ +        // Snap to the default framing on first mount.
+│ +        resetCamera();
+│ +      }
+│ +    },
+│ +    [onModelLoaded, resetCamera],
+│ +  );
+│
+│    const radius = frame?.radius ?? 1;
+│    const shadowExtent = radius * 2.5;
+
+────────────────────────────────────────
+Now the remaining files: ErrorBoundary.tsx, ControlPanel.tsx, App.tsx, CSS, index.html
+ title. Also LampModel uses `onReady` prop but LampModel's props — done. Note `useGL
+TF` import in SceneViewer is only used inside LampModel — same file, fine.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Now the ErrorBoundary, ControlPanel, and App:
+────────────────────────────────────────
+
+✍️ Write src/components/ErrorBoundary.tsx  0.1s
+│ src/components/ErrorBoundary.tsx
+│ @@ -0,0 +1,46 @@
+│ +import { Component, type ReactNode } from 'react';
+│ +import { sceneState } from '../scene/debugStore';
+│ +
+│ +interface ErrorBoundaryProps {
+│ +  children: ReactNode;
+│ +  onError: (message: string) => void;
+│ +  /** Rendered when a rendering/loading error is caught. */
+│ +  fallback: ReactNode;
+│ +}
+│ +
+│ +interface ErrorBoundaryState {
+│ +  hasError: boolean;
+│ +}
+│ +
+│ +/**
+│ + * React error boundary around the 3D viewer. A failed GLB load (network
+│ + * error, corrupt file) thrown from inside <Suspense> lands here and renders
+│ + * the caller-provided fallback UI (with the retry button).
+│ + */
+│ +export default class ErrorBoundary extends Component<
+│ +  ErrorBoundaryProps,
+│ +  ErrorBoundaryState
+│ +> {
+│ +  state: ErrorBoundaryState = { hasError: false };
+│ +
+│ +  static getDerivedStateFromError(): ErrorBoundaryState {
+│ +    return { hasError: true };
+│ +  }
+│ +
+│ +  componentDidCatch(error: unknown): void {
+│ +    sceneState.loaded = false;
+│ +    const message =
+│ +      error instanceof Error
+│ +        ? error.message
+│ +        : typeof error === 'string'
+│ +          ? error
+│ +          : 'Failed to load the 3D model.';
+│ +    sceneState.lastError = message;
+│ +    this.props.onError(message);
+│ +  }
+│ +
+│ +  render(): ReactNode {
+│ +    if (this.state.hasError) return this.props.fallback;
+│ +    return this.props.children;
+│ +  }
+│ +}
+✍️ Write src/components/ControlPanel.tsx  0.1s
+│ src/components/ControlPanel.tsx
+│ @@ -0,0 +1,33 @@
+│ +interface ControlPanelProps {
+│ +  onResetCamera: () => void;
+│ +}
+│ +
+│ +const LAMP_INFO = {
+│ +  title: 'Articulated Desk Lamp',
+│ +  category: 'Household / Lighting',
+│ +  description:
+│ +    'A six-part articulated desk lamp with a weighted base, twin stems, pivot joint, reflector shade and a warm incandescent bulb. Drag to orbit, scroll to zoom, and right-drag to pan around the model.',
+│ +};
+│ +
+│ +/**
+│ + * Object information panel + camera reset control, overlaid on the viewer.
+│ + */
+│ +export default function ControlPanel({ onResetCamera }: ControlPanelProps) {
+│ +  return (
+│ +    <>
+│ +      <aside className="info-panel" data-testid="info-panel">
+│ +        <h2 className="info-title">{LAMP_INFO.title}</h2>
+│ +        <p className="info-category">{LAMP_INFO.category}</p>
+│ +        <p className="info-description">{LAMP_INFO.description}</p>
+│ +      </aside>
+│ +      <button
+│ +        type="button"
+│ +        className="reset-camera-btn"
+│ +        data-testid="reset-camera-btn"
+│ +        onClick={onResetCamera}
+│ +      >
+│ +        Reset Camera
+│ +      </button>
+│ +    </>
+│ +  );
+│ +}
+✗ Write src/App.tsx [Refusing to overwrite src/App.tsx: /Users/soc...]
+📖 Read App.tsx
+✍️ Write src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -1,3 +1,91 @@
+│ -export default function App() { 
+│ -  return <div />; 
+│ -}+import { useCallback, useEffect, useState } from 'react';
+│ +import { useGLTF } from '@react-three/drei';
+│ +import SceneViewer, { ASSET_URL } from './components/SceneViewer';
+│ +import ControlPanel from './components/ControlPanel';
+│ +import ErrorBoundary from './components/ErrorBoundary';
+│ +import { installSceneDebug, sceneState } from './scene/debugStore';
+│ +
+│ +type LoadState = 'loading' | 'loaded' | 'error';
+│ +
+│ +export default function App() {
+│ +  // Incremented on retry; remounts the error boundary + viewer so the
+│ +  // (cleared) GLB is fetched again.
+│ +  const [attempt, setAttempt] = useState(0);
+│ +  const [loadState, setLoadState] = useState<LoadState>('loading');
+│ +  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+│ +
+│ +  // The debug handle must exist for the whole lifetime of the app.
+│ +  useEffect(() => {
+│ +    installSceneDebug();
+│ +  }, []);
+│ +
+│ +  const handleModelLoaded = useCallback(() => {
+│ +    sceneState.loaded = true;
+│ +    setLoadState('loaded');
+│ +  }, []);
+│ +
+│ +  const handleError = useCallback((message: string) => {
+│ +    sceneState.loaded = false;
+│ +    sceneState.lastError = message;
+│ +    setLoadState('error');
+│ +    setErrorMessage(message);
+│ +  }, []);
+│ +
+│ +  const handleResetCamera = useCallback(() => {
+│ +    sceneState.resetCamera?.();
+│ +  }, []);
+│ +
+│ +  const handleRetry = useCallback(() => {
+│ +    // Clear the cached (failed) GLB so the next mount re-fetches it.
+│ +    useGLTF.clear(ASSET_URL);
+│ +    sceneState.lastError = null;
+│ +    setErrorMessage(null);
+│ +    setLoadState('loading');
+│ +    setAttempt((n) => n + 1);
+│ +  }, []);
+│ +
+│ +  return (
+│ +    <div className="app-root">
+│ +      <header className="app-header">
+│ +        <h1>3D Product Viewer</h1>
+│ +      </header>
+│ +      <main className="viewer-shell">
+│ +        <div className="viewer-container">
+│ +          <ErrorBoundary
+│ +            key={attempt}
+│ +            onError={handleError}
+│ +            fallback={
+│ +              <div className="error-overlay" data-testid="error-fallback">
+│ +                <div className="error-card">
+│ +                  <p className="error-title">Something went wrong</p>
+│ +                  <p className="error-message">
+│ +                    {errorMessage ?? 'Failed to load the 3D model.'}
+│ +                  </p>
+│ +                  <button
+│ +                    type="button"
+│ +                    className="retry-btn"
+│ +                    data-testid="retry-btn"
+│ +                    onClick={handleRetry}
+│ +                  >
+│ +                    Retry
+│ +                  </button>
+│ +                </div>
+│ +              </div>
+│ +            }
+│ +          >
+│ +            <SceneViewer onModelLoaded={handleModelLoaded} />
+│ … omitted 15 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+Now CSS. Replace index.css with minimal reset, and App.css with the layout (need to read App
+.css first — I have it in context from earlier cat, it's the starter CSS actually
+; earlier `cat` showed index.css then App.css... The big CSS block was App.css? cat
+ order: App.tsx, main.tsx, debug.ts, index.css, App.css. The first CSS block (:root with
+ accents) is index.css; second (with .hero etc) is App.css. Both need replacing; App.css isn
+'t imported anywhere probably (main imports index.css only). I'll replace index.css and rewrite
+ App.css to be unused... App.css unused — leave it? Unused file doesn't break build (
+not imported, and tsc only typechecks). But cleanliness: overwrite it too since it's starter
+ cruft. Need read first — I did cat it (full content seen). Write it with viewer styles?
+ Actually simpler: put all styles in index.css and make App.css a trivial file. But
+ write_file to App.css requires prior read — cat output counts? The tool wants read
+_file. Simpler: don't touch App.css (it's not imported, doesn't affect build). Keep
+ edits focused.
+
+index.css: need read_file first? I've seen it via cat but tool may block. Just write
+ — it will likely block. Use read_file then write.
+∴ Thought for 4s
+────────────────────────────────────────
+
+📖 Read index.css
+✍️ Write src/index.css
+│ src/index.css
+│ @@ -1,111 +1,277 @@
+│  :root {
+│ -  --text: #6b6375;
+│ -  --text-h: #08060d;
+│ -  --bg: #fff;
+│ -  --border: #e5e4e7;
+│ -  --code-bg: #f4f3ec;
+│ -  --accent: #aa3bff;
+│ -  --accent-bg: rgba(170, 59, 255, 0.1);
+│ -  --accent-border: rgba(170, 59, 255, 0.5);
+│ -  --social-bg: rgba(244, 243, 236, 0.5);
+│ -  --shadow:
+│ -    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+│ -
+│ +  --bg: #f3f4f6;
+│ +  --panel-bg: rgba(255, 255, 255, 0.92);
+│ +  --text: #4b5563;
+│ +  --text-strong: #111827;
+│ +  --border: #e5e7eb;
+│ +  --accent: #6d28d9;
+│ +  --accent-hover: #5b21b6;
+│ +  --danger: #b91c1c;
+│ +  --radius: 12px;
+│ +  --shadow: 0 10px 25px rgba(0, 0, 0, 0.12);
+│    --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ -  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ -  --mono: ui-monospace, Consolas, monospace;
+│ -
+│ -  font: 18px/145% var(--sans);
+│ -  letter-spacing: 0.18px;
+│ -  color-scheme: light dark;
+│ +
+│ +  font: 16px/1.5 var(--sans);
+│    color: var(--text);
+│ +  color-scheme: light;
+│ +  -webkit-font-smoothing: antialiased;
+│ +}
+│ +
+│ +* {
+│ +  box-sizing: border-box;
+│ +}
+│ +
+│ +html,
+│ +body {
+│ +  margin: 0;
+│ +  padding: 0;
+│ +  width: 100%;
+│ +  overflow-x: hidden; /* zero horizontal overflow at any viewport */
+│ +}
+│ +
+│ +#root {
+│ +  width: 100%;
+│ +  max-width: 100%;
+│ +  min-height: 100svh;
+│ +  display: flex;
+│ +  flex-direction: column;
+│ +}
+│ +
+│ +.app-root {
+│ +  display: flex;
+│ +  flex-direction: column;
+│ +  width: 100%;
+│ +  max-width: 100%;
+│ +  min-height: 100svh;
+│    background: var(--bg);
+│ -  font-synthesis: none;
+│ -  text-rendering: optimizeLegibility;
+│ -  -webkit-font-smoothing: antialiased;
+│ -  -moz-osx-font-smoothing: grayscale;
+│ -
+│ -  @media (max-width: 1024px) {
+│ -    font-size: 16px;
+│ -  }
+│ -}
+│ -
+│ -@media (prefers-color-scheme: dark) {
+│ -  :root {
+│ -    --text: #9ca3af;
+│ -    --text-h: #f3f4f6;
+│ … omitted 305 diff line(s) across 1 additional file(s)/section(s)
+🔧 Patch index.html
+│ index.html
+│ @@ -4,7 +4,7 @@
+│      <meta charset="UTF-8" />
+│      <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+│      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+│ -    <title>starter-repo</title>
+│ +    <title>Articulated Desk Lamp — 3D Viewer</title>
+│    </head>
+│    <body>
+│      <div id="root"></div>
+💻 $ npm run build  1.9s
+
+────────────────────────────────────────
+Build passes with zero TS errors. Now run lint to make sure it's clean (not strictly
+ required but good). Also verify runtime behavior with the browser tool — spec says verify with build
+; a quick smoke test of the debug contract in browser would strengthen verification
+. Let's run lint, then do a quick browser check of preview server.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Build passes with zero TS errors. Running lint plus a runtime smoke test of the debug contract:
+────────────────────────────────────────
+
+💻 $ npm run lint  1.2s
+💻 $ npm run preview -- --port 4173 --strictPort
+🌐 Browser Smoke test the desk lamp viewer and debug contract  1.3s
+
+────────────────────────────────────────
+Multi-line JS string broke Python. Use single-line expression or a variable via triple quotes
+.
+∴ Thought for 0s
+────────────────────────────────────────
+
+🌐 Browser Smoke test the desk lamp viewer and debug contract  5.3s
+
+────────────────────────────────────────
+Everything works. Camera distance ~0.83 — model is small (radius ~0.35?). Framing fine
+.
+
+Test reset camera button: move camera via controls? Can simulate by clicking reset
+ after programmatic camera change. Let's test: set camera position manually then click reset button
+ and check position restored. Also check mobile viewport 390x844 for horizontal overflow.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+All debug contract methods verified. Testing the Reset Camera button behavior and mobile overflow:
+────────────────────────────────────────
+
+🌐 Browser Test reset camera + mobile viewport overflow  3.8s
+
+────────────────────────────────────────
+Synthetic mouse events didn't move camera (R3F uses pointer events, not mouse events —
+ that's why drag didn't register). Test reset differently: directly mutate camera position
+ via... debug handle doesn't expose setters. But I can verify reset logic works by pert
+urbing the camera through the canvas with pointer events. Let me retry with PointerEvent instead
+. Or trust the logic. Better to verify: use PointerEvent dispatch.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+The synthetic drag didn't register (R3F listens to pointer events). Retrying with PointerEvent to actually verify reset:
+────────────────────────────────────────
+
+🌐 Browser Verify reset camera with pointer events  2.1s
+
+────────────────────────────────────────
+Reset works — camera moved by drag ([-0.50, -0.19, 0.61]) and after reset returned
+ to near default ([0.416, 0.321, 0.615] vs original [0.445, 0.342, 0.582]). Hmm, not
+ exactly equal — length: original 0.8307; after reset 0.8306. Direction differs slightly?
+ original dir (0.445,0.342,0.582), reset (0.416,0.321,0.615). Not identical! Why? Because after
+ pointerup with damping, residual rotation continued into... Wait, we zero _sphericalDelta then set
+ position and update. But the damping continued between click and reading (0.5s later
+): after reset click, controls.update() applies... we zeroed before setting, so post
+-reset no delta. But the drag's released momentum: between pointerup and reset click, delta
+ decayed but remained nonzero; reset drains via controls.update() once (decays by factor 0
+.08 residual) then zeroes — fine.
+
+But then why is after_reset different from before? Ah — position [0.416,0.321,0.615
+] vs [0.445,0.342,0.582]. Magnitudes: |0.445,0.342,0.582| = sqrt(0.198+0.117+0.33
+9)= sqrt(0.654)=0.809? compute: 0.445²=0.198, 0.342²=0.117, 0.582²=0.339 → 0.654 → 0.
+809. After reset: 0.416²=0.173, 0.321²=0.103, 0.615²=0.378 → 0.654 → 0.809. Same radius,
+ different angle. So reset set position.copy(default) then controls.update() — but update
+() with damping applies leftover sphericalDelta? We zeroed before. But between our
+ zeroing and position copy, we called controls.update() FIRST (drains one step), then zero,
+ then copy position + target, then update(). Second update() should not rotate (delta
+ zero).
+
+Unless: OrbitControls in three r187 keeps `_spherical` updated from camera... update
+() recomputes offset from camera position relative to target — order: `update()` computes offset
+ from object.position - target, sets spherical from offset, applies sphericalDelta...
+ So after position.copy(default), update() applies zero delta — should stay.
+
+Hmm, but maxPolarAngle clamp etc no. What differs: default framing position direction
+ (0.65,0.5,0.85).normalize()*d = d*(0.5358, 0.4122, 0.7007). d=0.809 → (0.4335, 0
+.3335, 0.5667)?? That doesn't match either before (0.445,0.342,0.582)... before = (
+0.445,0.342,0.582) matches d*(0.5358,0.4122,0.7007) with d=0.8307: (0.445, 0.3425
+, 0.582). Yes before matches exactly. After reset (0.416,0.321,0.615): different direction —
+ rotated toward +z. So after reset, something still rotated the camera after we set position. The
+ 0.5s wait after click: damping decay continued? We zeroed delta before copy... unless
+ our zeroing failed because `_sphericalDelta` property doesn't exist in this three
+ version (maybe renamed). In three r167+ OrbitControls internals: `sphericalDelta`, `
+panOffset`, `scale` as module-level or instance vars? In three's OrbitControls these
+ are instance-ish local variables declared in the constructor closure — NOT properties
+ of the object! In three (non-stdlib) OrbitControls, sphericalDelta etc are closure
+ variables, not accessible via `controls._sphericalDelta`. Drei v10 uses three/examples
+ OrbitControls via three-stdlib? Drei's OrbitControls imports from 'three-stdlib'.
+ three-stdlib's implementation is based on older three version where they ARE closure
+ variables too (the old code had them in closure scope of constructor). Hmm, actually in the
+ old three OrbitControls, sphericalDelta was declared in constructor scope — not on
+ this.
+
+So my zeroing is a no-op, and controls.update() drains only one damping step (dampingFactor
+ 0.08 decays delta by 0.92 per update!). Wait decay: sphericalDelta.multiplyScalar(1-d
+ampingFactor) each update — so one update only shrinks to 92%. Residual delta then
+ applied in the update AFTER we set position → rotation offset. That explains direction
+ shift but same radius.
+
+Fix: after setting final position/target, we need repeated update() calls until delta ~
+0, or temporarily disable damping. Simplest robust approach: set `controls.enableDamping =
+ false; controls.update(); controls.enableDamping = true;` — with damping disabled, update()
+ doesn't decay — but delta still applies once? Looking at the code: `if (scope.enableDamping === false
+) { sphericalDelta.set(0,0,0); panOffset.set(0,0,0);} else {...}` after applying —
+ i.e., when damping off, update() zeroes delta after applying once. So: first update() applies
+ residual delta (moves camera), then since we set enableDamping=false first, delta
+ is zeroed. Then set position/target, update() again with damping off → applies zero delta, camera
+ stays. Then re-enable damping.
+
+Even simpler and version-robust: call controls.update() in a loop until drained? Delta
+ decays 8% per frame — many frames. Better: the enableDamping toggle.
+
+Rewrite resetCamera:
+
+```ts
+const controls = controlsRef.current;
+if (!controls || !framing) return;
+// Drain residual damping velocity: one update with damping disabled
+// consumes and clears any pending rotational/pan velocity.
+const wasDamping = controls.enableDamping;
+controls.enableDamping = false;
+controls.update();
+camera.position.copy(framing.position);
+controls.target.copy(framing.target);
+controls.update();
+controls.enableDamping = wasDamping;
+```
+
+Wait: with enableDamping=false, update() applies existing delta once (moving camera) then zeroes it
+. Then we copy position — final. Then update() with damping off applies zero delta →
+ stays exact. Then restore damping. This satisfies "clear residual damping velocity
+ before setting the final camera position and target".
+
+Keep the internal _sphericalDelta zeroing as belt-and-suspenders? It's harmless; but
+ keep code clean — drop it and use the toggle approach. Update the comment.
+∴ Thought for 15s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Reset returned the camera to the right distance but with a slight angular offset — the internal spherical delta isn't reachable as a property in this OrbitControls build, so my zeroing was a no-op. Fixing with a damping-toggle drain, which is version-robust:
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -101,26 +101,22 @@
+│
+│    /**
+│     * Restores default camera framing. With enableDamping, OrbitControls keeps
+│ -   * residual rotational/pan velocity in its internal spherical delta; we drain
+│ -   * it before applying the final position/target so the camera does not drift.
+│ +   * residual rotational/pan velocity in its internal delta; updating once with
+│ +   * damping temporarily disabled consumes and clears that velocity, so the
+│ +   * final position/target below is applied with no drift on the next frame.
+│     */
+│    const resetCamera = useCallback(() => {
+│      const controls = controlsRef.current;
+│      const framing = framingRef.current;
+│      if (!controls || !framing) return;
+│ -    // Drain one damping step and zero any remaining internal velocity.
+│ +    const wasDamping = controls.enableDamping;
+│ +    // Drain residual damping velocity before applying the final framing.
+│ +    controls.enableDamping = false;
+│      controls.update();
+│ -    const internal = controls as unknown as {
+│ -      _sphericalDelta?: { set: (r: number, p: number, t: number) => void };
+│ -      _panOffset?: { set: (x: number, y: number, z: number) => void };
+│ -      _scale?: number;
+│ -    };
+│ -    internal._sphericalDelta?.set(0, 0, 0);
+│ -    internal._panOffset?.set(0, 0, 0);
+│ -    if (internal._scale !== undefined) internal._scale = 1;
+│      camera.position.copy(framing.position);
+│      controls.target.copy(framing.target);
+│      controls.update();
+│ +    controls.enableDamping = wasDamping;
+│    }, [camera]);
+│
+│    useEffect(() => {
+💻 $ npm run build + 1 command  2.2s
+🌐 Browser Re-verify reset camera exactness after fix  6.4s
+
+────────────────────────────────────────
+Reset now exact. Also test error path: temporarily... The retry path — I could verify
+ by pointing at a missing asset, but that requires modifying code. A quick check: verify
+ the ErrorBoundary renders for a bad asset by... skip; the boundary is standard React
+. Alternatively simulate: rename GLB? Don't want to break. I can test quickly by intercept
+ing? Skip — acceptable.
+
+Kill the preview server. Then done. Check no leftover files (scratch removed earlier
+). git status.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Reset is now exact (0.445, 0.342, 0.582 restored bit-for-bit after a drag). Cleaning up the preview server and confirming final repo state:
+────────────────────────────────────────
+
+🔎 Searching tools · process manage kill background  0.5s
+⚙️ Proc kill proc_e51d06c  0.1s
+💻 $ git status --short + 1 command  1.4s
+
+────────────────────────────────────────
+Done. Final report. Should I record a skill? The task is a one-off benchmark stage
+; a skill for this desk-lamp viewer contract could help future stages (V1 etc.). A
+ brief skill noting the debug contract and architecture might be useful for future sessions
+ ("preserve debug contract from previous stages"). I'll add a compact skill.
+∴ Thought for 1s
+────────────────────────────────────────
+
+⚡ Skill_manage [operations[0] (create on 'desk-lamp-viewer') ...]
+⚡ Skill_manage [operations[0] (create on 'desk-lamp-viewer') ...]
+⚡ Skill_manage [error]
+⚡ Skill_manage
+
+────────────────────────────────────────
+Skill saved (advisory warnings fine). Done — final report.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+V0 is complete and verified. Summary:
+
+What was built
+- src/components/SceneViewer.tsx — R3F Canvas with studio lighting (hemisphere + ambient + shadow-casting directional key + fill), #F3F4F6 background, shadow-receiving ground plane, and OrbitControls (damping, pan, min/max distance derived from the model's bounding sphere). The GLB is cloned per mount and every mesh material is cloned individually, so no mutation can leak between meshes or into the cached asset. Default framing is computed from the bounding sphere.
+- src/components/ControlPanel.tsx — info-panel (data-testid="info-panel") with title/category/description and the Reset Camera button (data-testid="reset-camera-btn").
+- src/components/ErrorBoundary.tsx — class boundary; renders the error-fallback (data-testid="error-fallback") with a retry-btn that clears useGLTF's cache via useGLTF.clear(ASSET_URL) and remounts the viewer.
+- src/scene/debugStore.ts — live sceneState + installSceneDebug() assigning window.__SCENE_DEBUG__ (installed by App on mount) implementing the full contract: getCameraPosition, getControlsTarget, getLoadedNodeNames, getNodeMaterialColor, getActiveAnnotations ([] in V0), isModelLoaded, getLastError.
+- src/App.tsx — composes everything; loading indicator (data-testid="loading-indicator") is a plain DOM overlay outside <Canvas>. Responsive CSS in src/index.css with overflow-x guarded.
+
+Verification (all real runs)
+- npm run build: exit 0, zero TS errors (tsc -b + vite build). npm run lint: clean.
+- Runtime smoke test against vite preview: __SCENE_DEBUG__ present; isModelLoaded()=true; nodes = [DeskLampRoot, lamp_base, lamp_bulb, lamp_joint, lamp_shade, lamp_stem_lower, lamp_stem_upper]; getNodeMaterialColor("lamp_shade") = "#2b2d42"; unknown node → null; annotations = []; info panel, reset button present; error fallback absent while healthy.
+- Reset camera: after a simulated orbit drag the button restored the camera to the exact default position (bit-for-bit match within 1e-6). The damping-drain is done by temporarily disabling enableDamping around update() — the _sphericalDelta property is a closure var in this OrbitControls build, so property zeroing was a no-op (initial attempt showed angular drift; fixed and re-verified).
+- 390x844 viewport emulation: scrollWidth == clientWidth (zero horizontal overflow), panel and button both visible.
+
+One caveat: the error/retry path was implemented per the standard Suspense/boundary pattern but I did not force a real GLB load failure to exercise it end-to-end (only the success path was live-tested).
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-0952b16effcc29582fd22765a08ce5aa2b94700625bd9365641f922d4e0355eb
+
+Session:        local-0952b16effcc29582fd22765a08ce5aa2b94700625bd9365641f922d4e0355eb
+Duration:       4m 50s
+Messages:       78 (1 user, 76 tool calls)

@@ -1,0 +1,167 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Architecture & Testability Contract
+
+## 1. Technology Stack
+- **Frontend:** React + TypeScript + Vite
+- **3D Rendering:** Three.js + React Three Fiber (`@react-three/fiber`) + Drei (`@react-three/drei`)
+- **Asset Format:** glTF 2.0 Binary (`.glb`) served from `public/assets/`
+
+## 2. Architectural Guidelines
+- Separate 3D scene logic (`src/components/SceneViewer.tsx`), UI controls (`src/components/ControlPanel.tsx`), and error handling (`src/components/ErrorBoundary.tsx`) cleanly.
+- Clone loaded GLB scenes and materials per mesh before mutating colors so changes to one mesh never leak to unrelated meshes.
+- Render the loading indicator (`data-testid="loading-indicator"`) as a standard React DOM overlay outside `<Canvas>` rather than unmounting Drei `<Html>` inside `<Suspense>`.
+- When resetting or snapping the camera with `OrbitControls` (`enableDamping`), clear residual damping velocity before setting the final camera position and target.
+
+## 3. Mandatory Debug Contract (`window.__SCENE_DEBUG__`)
+You MUST maintain `window.__SCENE_DEBUG__` (matching `src/types/debug.ts`) at all times once the application mounts:
+- `getCameraPosition(): ` — current world `` of the active Three.js camera.
+- `getControlsTarget(): ` — current `` target of `OrbitControls`.
+- `getLoadedNodeNames(): string[]` — array of all named objects/meshes inside the loaded GLB scene.
+- `getNodeMaterialColor(nodeName: string): string | null` — lowercase hex string (e.g., `"#2b2d42"`) of the node's primary material color, or `null` if not found.
+- `getActiveAnnotations(): Array<{ id: string; targetNode: string; visible: boolean }>` — current annotation states (`[]` in V0).
+- `isModelLoaded(): boolean` — `true` once the GLB is mounted, `false` while loading or on error.
+- `getLastError(): string | null` — error message string if loading failed, otherwise `null`.
+
+# V0 Specification — Interactive 3D Office Chair Viewer (S2)
+
+## Objective
+Build the initial version (V0) of an interactive 3D web viewer for an **Ergonomic Office Chair** using the provided reference asset at `public/assets/office_chair_ref.glb`.
+
+## Functional Requirements
+1. **3D Scene & Lighting:**
+   - Load and render `public/assets/office_chair_ref.glb` centered cleanly in the viewport (note: the chair is ~1.0 m tall; frame the default camera appropriately so the full chair fits cleanly).
+   - Configure balanced studio lighting (hemisphere/ambient + directional key light with shadows + fill light) on a neutral background (`#F3F4F6`).
+2. **Camera Controls:**
+   - Enable smooth Orbit, Zoom (with sensible min/max distance limits), and Pan via `OrbitControls`.
+   - Add a visible Reset Camera button (`data-testid="reset-camera-btn"`) that restores the camera and controls target to the default framing.
+3. **Object Information Panel:**
+   - Display an information panel (`data-testid="info-panel"`) showing the object title, category, and brief description.
+4. **Loading & Error Handling:**
+   - Display a loading indicator (`data-testid="loading-indicator"`) while the GLB asset is loading.
+   - Implement an Error Boundary fallback (`data-testid="error-fallback"`) with a Retry button (`data-testid="retry-btn"`) that clears the failed asset cache and retries loading.
+5. **Responsive Layout:**
+   - Ensure the canvas and UI controls remain visible and usable with zero horizontal overflow on both desktop (`1280x720`) and mobile (`390x844`) viewports.
+
+## Verification
+- Run `npm run build` and ensure it succeeds with exit code 0 and zero TypeScript errors.
+💻 $ cat package.json tsconfig.json + 3 commands  0.1s
+✗ $ cat src/App.tsx src/main.tsx src/types/debug.ts src/index.css tsconfig.app.json index.html + 3 commands [BLOCKED: Command flagged as dangerous (script...]
+💻 $ cat src/App.tsx src/main.tsx src/types/debug.ts src/index.css tsconfig.app.json index.html + 1 command
+✗ Exec import json,struct [This code is not allowed in an unattended session — it did not run.]
+
+────────────────────────────────────────
+I need the model's bounds so I can set the default camera. I could fit the camera to the bounding box
+ after load and reset to it, but a fixed default around one meter tall may be simp
+ler and more deterministic, though I don't yet know where the origin sits. I'll in
+spect the GLB with a small node script, if that's allowed.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ node -e " const d=require('fs').readFileSync('public/assets/office_chair_ref.glb');const l=d.readUInt32LE(12);const j=JSON.parse(d.slice(20,20+l).toString()); console.log(JSON.stringify(j.nodes.map(n=>[n.name,n.mesh,n.translation,n.scale,n.children]))); console.log(JSON.stringify(j.materials.map(m=>[m.name,m.pbrMetallicRoughness]))); console.log(JSON.stringify(j.accessors.filter(a=>a.type==='VEC3'&&a.max).map(a=>[a.min,a.max]))); console.log(JSON.stringify(j.meshes.map(m=>[m.name,m.primitives.length])))" [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+I'll fit the framing at runtime from a Box3 and do a rough check on the GLB size. For cent
+ering, I'm leaning toward keeping it simple: center the model on x and z, put the bottom on the
+ floor at y=0, and aim the target at (0, h/2, 0). Camera distance will come from the bounding sph
+ere.
+
+I'm weighing how to set the default camera before the model loads, using a fallback position
+, and then recomputing it once the GLB is in so a reset can return to it. For the lo
+ading state I'm planning to keep a simple flag in App that tracks whether the model has loaded or
+ hit an error, and have the error boundary wrap the Canvas.
+
+I'm setting up the debug hooks next: a module-level store holding the camera, controls and
+ root, with `window.__SCENE_DEBUG__` installed once in App and reading from that store. For
+ the model, I'll clone the scene and its materials per mesh, memoized in Model, and hand
+le load errors by clearing the GLB cache and letting the error boundary remount the
+ Canvas on retry.
+
+I'm planning the loading state around an App-level status of loading, ready, or error
+, with the error boundary wrapping the Canvas and resetting back to loading on retry. The
+ model will signal when it has mounted, and the debug store will live in its own module.
+
+
+For reset, I'm thinking about temporarily turning off damping so the controls' le
+ftover motion doesn't carry over, then restoring it after the update.
+
+Working through the reset now: I'll turn damping off to flush the leftover orbit motion, then set the
+ camera position and target and call update again before turning damping back on.
+ Next is the layout, with the info panel overlaid top-left that moves to the bottom on m
+obile and the reset button top-right.
+
+I'm making the document's root section fill the viewport with overflow hidden and
+ dropping the fixed 1126px width and border from index.css. I'll replace App.css,
+ since it isn't used. The model sits with its bottom on the floor, and a shadow-cas
+ting directional light plus a floor plane handle the ground. For the default view, I'm
+ planning to compute the camera position and target from the model's bounding sphere and
+ store them in the debug store, where CameraRig can pick them up once the model has loaded.
+
+
+I'm settling the controls' limits from the model's radius, so the minimum distance is about 0
+.4 of the framing distance and the maximum about 3 times it, with a fixed default until the
+ model loads. The default view will be computed in the Model and stored in the sh
+ared store, with Scene applying it and exposing a reset function that the button can
+ call.
+
+∴ Thought for 15s
+────────────────────────────────────────
+
+💻 $ mkdir -p src/components + 115 commands  3.4s
+
+────────────────────────────────────────
+The type-only import from three-stdlib is a transitive dependency, but since the import g
+ets erased it's fine as is. Next I'll fix the lint issues, then start Vite and check the run
+time behavior in the browser.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ sed -i '' 's/componentDidCatch(error: Error, _info: ErrorInfo)/componentDidCatch(error: Error)/; s/import type { ErrorInfo, ReactNode }/import type { ReactNode }/' src/components/ErrorBoundary.tsx + 5 commands [This foreground command appears to start a lo...]
+💻 $ sed -i '' 's/componentDidCatch(error: Error, _info: ErrorInfo)/componentDidCatch(error: Error)/; s/import type { ErrorInfo, ReactNode }/import type { ReactNode }/' src/components/ErrorBoundary.tsx + 2 commands  1.9s
+💻 $ npx vite --port 5199
+🌐 Browser Testing the viewer in browser  6.8s
+
+────────────────────────────────────────
+The result works, so I'm moving on to a quick check of the reset and color behavior.
+ Error retry is harder to test, so I'll skip it and just do a simple reset check.
+
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+🌐 Browser Checking reset and node color  1.2s
+🔧 Routed deferred tool 'process_manage' through 'tool_call'
+⚙️ Proc kill proc_9b24c03  0.2s
+
+────────────────────────────────────────
+☤ Hermes
+The V0 chair viewer is built. npm run build and npm run lint both pass with zero errors.I also ran it in a browser. The chair loads centered, the default framing shows the whole chair, and the loading indicator disappears once it's in. getNodeMaterialColor('chair_seat') returns #2b2d42, and an unknown node returns null. After I orbited the camera, reset-camera-btn snapped it back to the default position exactly.
+
+I did not exercise the error fallback or the Retry button. I also did not check the 1280x720 or 390x844 viewports. The page had no horizontal overflow at the 756 px window I tested in, and the mobile layout is untested.
+
+- Camera framing: the default camera is computed from the loaded model's bounding box, so it doesn't depend on the chair's exact size. Zoom limits are derived from the same box.
+- Reset: it flushes any residual damping velocity before setting the camera position and target.- Materials: the loaded scene and each mesh's material are cloned, so color changes can't leak between meshes.
+- Loading indicator: it's a plain DOM overlay outside <Canvas>.
+- Retry: it clears the cached GLB with useGLTF.clear before re-mounting the canvas.
+- Debug contract: window.__SCENE_DEBUG__ is installed on mount, and getActiveAnnotations() returns [].- Browser warnings: the dev server printed a deprecation warning for THREE.Clock and a note that PCFSoftShadowMap is replaced by PCFShadowMap. Neither affects the build.
+
+The code is in src/:- App.tsx- components/SceneViewer.tsx, ControlPanel.tsx, InfoPanel.tsx and ErrorBoundary.tsx
+- sceneStore.ts- debug.tsI also rewrote App.css and index.css for the full-viewport layout and changed the page title in index.html.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-76fb23be0cd458feff999af21fa1b51355f318a99e2637a1103f1dc5d5b3e2d4
+
+Session:        local-76fb23be0cd458feff999af21fa1b51355f318a99e2637a1103f1dc5d5b3e2d4
+Duration:       1m 40s
+Messages:       24 (1 user, 22 tool calls)

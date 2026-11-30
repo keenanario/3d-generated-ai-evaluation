@@ -1,0 +1,504 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 02 — Procedural 3D Asset Generation & Integration (S2: Office Chair)
+
+## Objective
+Replace `public/assets/office_chair_ref.glb` with a procedurally generated 3D Ergonomic Office Chair created via the Blender Python API (`bpy`). Blender CLI (`blender`) and Khronos glTF Validator (`gltf-validator`) are available in the terminal.
+
+## Deliverables
+1. **Generator Script:** `scripts/generate_office_chair.py` (runnable via `blender --background --python scripts/generate_office_chair.py`).
+2. **Generated Asset:** `public/assets/office_chair_generated.glb`.
+3. **Web Integration:** Update the web app to load `public/assets/office_chair_generated.glb` by default while preserving all V0 and V1 features.
+
+## Coordinate System & Global Constraints
+- **Units:** Metric (1 Blender unit = 1 meter).
+- **Origin & Grounding:** The bottom of all 5 caster wheels in `chair_base` must rest on the ground plane at `Z = 0` in Blender (`Y = 0` in glTF), centered around `(0, 0)`.
+- **Canonical Orientation:** The front of the chair faces `-Y` in Blender (`+Z` forward in Three.js), with the backrest toward `+Y`.
+- **Target Bounding Box:** Width (X) `0.64 m ± 0.08 m`, Depth (Y) `0.60 m ± 0.08 m`, Height (Z) `1.01 m ± 0.08 m`.
+- **Mesh Hygiene:** Apply rotation/scale transforms, recalculate outward normals, total triangle count `< 25,000`.
+
+## Component & Mesh Naming Contract
+All parts must be physically connected (no floating parts), parented under `OfficeChairRoot`, and named **exactly** as specified below (join sub-parts of each logical component into a single named mesh):
+
+| Node Name | Geometry & Dimensions (Blender Z-up) | Placement & Connectivity | Default PBR Material |
+| :--- | :--- | :--- | :--- |
+| `chair_base` | Central hub cylinder (R=`0.042 m`, H=`0.055 m`) + 5 radial legs (R=`0.016 m`, reach=`0.29 m` at `72°` intervals) + 5 vertical stems + 5 caster wheels (R=`0.025 m`, width=`0.028 m`). | Hub at `(0, 0, 0.095)`; legs slope down to `Z=0.062`; wheel 
+centers at `Z=0.025` so bottoms rest at `Z=0`. | `#1F2229`, Metallic `0.1`, Roughness `0.5` |
+| `chair_cylinder` | Outer gas-lift tube (R=`0.026 m`, H=`0.22 m`) + inner piston (R=`0.017 m`, H=`0.14 m`) + under-seat mounting block (`0.18 × 0.20 × 0.04 m`). | Outer tube centered at `(0, 0, 0.20)`, piston at `(0, 0, 0.36)`, mounting block at `(0, 0.01, 
+0.42)`. | `#C8CDD5`, Metallic `0.9`, Roughness `0.2` |
+| `chair_seat` | Beveled rectangular cushion (`0.48 × 0.46 × 0.065 m`, bevel=`0.02 m`). | Centered at `(0, -0.01, 0.465)` directly atop the mounting block. | `#2B2D42`, Metallic `0.0`, Roughness `0.85` |
+| `chair_backrest` | Rear support spine (R=`0.018 m`) + beveled backrest panel (`0.44 × 0.055 × 0.48 m`, bevel=`0.018 m`). | Spine runs from `(0, 0.08, 0.42)` to `(0, 0.255, 0.44)` and up to `(0, 0.275, 0.72)`; panel centered at `(0, 0.245, 0.77)`, reclined 
+backward (`+Y`) by `8°` around X. | `#2B2D42`, Metallic `0.0`, Roughness `0.85` |
+| `chair_armrest_left` | L-shaped tubular bracket (R=`0.014 m`) + beveled top pad (`0.065 × 0.26 × 0.025 m`). | Bracket from `(-0.20, 0, 0.435)` out to `(-0.285, 0, 0.435)` and up to `(-0.285, 0, 0.655)`; pad centered at `(-0.285, -0.02, 0.665)`. | `#1F2229`, 
+Metallic `0.1`, Roughness `0.5` |
+| `chair_armrest_right` | Mirror of `chair_armrest_left` on `+X`. | Bracket from `(+0.20, 0, 0.435)` to `(+0.285, 0, 0.435)` up to `(+0.285, 0, 0.655)`; pad centered at `(+0.285, -0.02, 0.665)`. | `#1F2229`, Metallic `0.1`, Roughness `0.5` |
+
+## Export & Verification
+1. Export via `bpy.ops.export_scene.gltf` with `export_format='GLB'`, `export_yup=True`, `export_apply=True`, `export_materials='EXPORT'`.
+2. Run `gltf-validator public/assets/office_chair_generated.glb` and ensure **0 errors**.
+3. Run `npm run build` and ensure exit code 0.
+
+────────────────────────────────────────
+Let me look at the workspace first.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ ls -R public scripts src 2>/dev/null + 1 command
+💻 $ which blender gltf-validator + 2 commands
+📖 Read sceneRuntime.ts
+
+────────────────────────────────────────
+Simple. Change MODEL_URL to generated glb. Now write the Blender generator script.
+
+Design the script: create meshes per component, join into named mesh objects, parent under Office
+ChairRoot (empty or armature-less object). Use bmesh/primitives. Ensure wheels at
+ Z=0 bottoms. Export GLB.
+
+Write script carefully:
+
+- chair_base: hub cylinder at (0,0,0.095) R=0.042 H=0.055. 5 legs: cylinders R=0.0
+16, from hub sloping down to Z=0.062 at radius 0.29. Legs at 72° intervals. Vertical
+ stems: from Z=0.062 down to wheel center Z=0.025? Spec: legs slope down to Z=0.06
+2; wheel centers at Z=0.025; vertical stems connect leg end to wheel. Wheels: cylinders
+ R=0.025 width(height)=0.028 oriented with axis horizontal, rolling direction radial
+... wheel axis should be perpendicular to leg direction (horizontal, tangent). Simple
+st: wheel cylinder rotated so its axis is horizontal, aligned tangentially. Bottom
+ at Z=0 since center 0.025 = R.
+- chair_cylinder: tube + piston + block, join.
+- chair_seat: cube 0.48x0.46x0.065 with bevel. Use bevel modifier or bmesh create
+_cube then bevel. Simpler: use bmesh.ops.create_cube then bevel operator? Easiest:
+ add cube, add bevel modifier (width 0.02, segments 1), apply modifier via bpy.ops.object.mod
+ifier_apply.
+- chair_backrest: spine (curve of cylinders R=0.018 along the points) + beveled panel rotated
+ 8° around X, joined.
+- armrests: bracket tube L-shape with radius 0.014: from (-0.20,0,0.435) to (-0.285,
+0,0.435) to (-0.285,0,0.655) — tube via cylinders + sphere joints. Pad beveled cube.
+- Materials with metallic/roughness via Principled BSDF.
+- Parent all under empty "OfficeChairRoot". Actually glTF export of empty parent:
+ fine, exports as node. Spec says parented under OfficeChairRoot.
+- Apply transforms: since objects placed via geometry in world coords (I'll create
+ meshes with vertices in world space, object at origin), rotation/scale is identity anyway
+; still run bpy.ops.object.transform_apply. Then join sub-parts: create each part as separate
+ object then join with ctrl-j equivalent into named object.
+- Normals: enter edit mode, select all, recalc outward.
+- Triangle count: keep segments low (cylinders 12-16 segs). Fine.
+- Bounding box: X extent: armrest pads at ±0.285 + half pad 0.0325 → ~0.635 ≈ 0.64±0.
+08 ok. Depth: backrest panel +Y 0.245+0.0275+recline... ~0.28; front: seat front -
+0.01-0.23 = -0.24, armrest pad front -0.02-0.13=-0.15, wheels extend -0.29ish in Y depending
+ on orientation... legs reach 0.29 radius, so wheels give ±0.29+wheel. Depth ~0.58
+5 ok. Height: backrest top: panel centered 0.77 + half 0.24 reclined → ~1.01. Good
+.
+
+Wheel orientation: wheel center at leg-end radius. Place wheel center at distance
+ 0.29-0.03 maybe. Leg horizontal reach 0.29; wheel center at leg end position: (r
+*cos, r*sin, 0.025) with r=0.29? Legs slope down to Z=0.062 at reach 0.29 — vertical
+ stem from (0.29, Z=0.062) down to wheel center Z=0.025 at same XY. Wheel: cylinder with
+ axis horizontal, tangent direction. Tangent unit = (-sin θ, cos θ, 0). Wheel axis
+ along tangent: rotate cylinder so its local Z (axis) points along tangent: rotate about
+ world Z by θ+90°. Cylinder default axis is Z. To make axis horizontal along tangent: rotate Z
+ by... rotation_euler = (0, pi/2, ...) — rotate around X by 90° makes axis along Y.
+ Then rotate around Z by θ. So euler (pi/2, 0, θ) gives axis along... rotating Y-axis (
+after first rotation) around Z by θ: axis = (-sin θ, cos θ, 0). Yes, tangent. Good
+.
+
+Materials per component with the given PBR.
+
+Front faces -Y: seat centered at (0,-0.01,...) — fine.
+
+Bevel modifier: use width 0.02 with 'WIDTH' — on a 0.065-thick cube bevel 0.02 works
+ (half thickness 0.0325 > 0.02). Backrest panel thickness 0.055, bevel 0.018 ok. Pad
+ thickness 0.025, bevel... pad 0.065×0.26×0.025 with bevel? Spec says "beveled top pad
+" with dims; bevel maybe 0.01. Half thickness 0.0125, bevel 0.01 ok.
+
+Write script. Use helper functions:
+
+def add_cyl(r, h, center, axis=..., segments): create mesh via bmesh or primitive
+_add then translate. Simpler: bpy.ops.mesh.primitive_cylinder_add(radius=r, depth
+=h, location=center, rotation=euler), each becomes its own object; then join.
+
+Also uv sphere at joints for connectivity.
+
+Legs: cylinder between hub point (start near hub, at radius 0.04, z ~0.09) and end
+ (radius 0.29, z 0.062). Compute midpoint, length, rotation: axis direction; use rotation
+ quaternion via mathutils: direction.to_track_quat('Z','Y').
+
+Spine: cylinder from (0,0.08,0.42) to (0,0.255,0.44) and from (0,0.255,0.44) to (0,
+0.275,0.72), spheres at joints, R=0.018.
+
+Armrest bracket: horizontal cyl from (-0.20,0,0.435) to (-0.285,0,0.435), vertical cyl from (-
+0.285,0,0.435) to (-0.285,0,0.655), sphere joint. Pad cube 0.065×0.26×0.025 at (-0
+.285,-0.02,0.665), bevel 0.01.
+
+Backrest panel: cube 0.44 (X) × 0.055 (Y) × 0.48 (Z) at (0,0.245,0.77), bevel 0.018, rotate
+ X by 8° (recline backward +Y). Order: create at location, apply bevel, then rotate around
+ X by +8°... rotation about its own center: set object rotation after bevel? Rotation
+ around object origin = its center since cube centered. But recline 8° around X at
+ center position — fine. But note top of panel rotates backward +Y with positive X
+ rotation? Positive rotation around X: +Y → +Z. So point above center (0,0,+h) moves toward -
+Y... rotation X positive: y' = y cos - z sin, z' = y sin + z cos. Point (0,0,0.24): y
+' = -0.24 sin8 <0 → moves forward. We want backward (+Y), so use -8° rotation. Top
+ should go +Y (backward). y' = -z sin(-8°) = +0.24 sin8. So rotation_euler = (-8°
+,0,0).
+
+Seat: cube at (0,-0.01,0.465).
+
+Join: collect objects per component, select, make active the named one, bpy.ops.object
+.join().
+
+Then create empty OfficeChairRoot, parent all 6 meshes with keep_transform.
+
+Normals: for each mesh, edit mode select all, bpy.ops.mesh.normals_make_consistent(inside
+=False). Cube + bevel gives fine normals; cylinders from primitives fine. Do it anyway after
+ join.
+
+Transforms: objects are at identity location with geometry in world coords? primitive_add
+ with location param sets object location — object's geometry is centered at local
+ origin, object location = center. After join, the joined object takes active object's transform
+; other objects' geometry gets... join merges geometry into active, applying their
+ transforms? Actually join bakes the other objects' matrices into the mesh data. Result
+: single object at active's location, geometry world-space relative. Simplest: after join
+, set object location to (0,0,0)? Object location = active's location, and geometry is relative
+ to that. To make everything clean, after join: bpy.ops.object.transform_apply(location/
+rotation/scale) — that bakes into vertices making object at origin. Then set object
+ matrix to identity. Good — transform_apply handles it.
+
+But rotations: for wheels with rotation, if wheels joined into chair_base whose active object (
+hub) has no rotation — join bakes rotations of non-active objects into mesh. Fine.
+
+Reclined panel: set object rotation, join into chair_backrest (active = spine cylinder
+ at some location). Panel rotation baked. Good.
+
+Bevel: apply modifier before joining (need object mode ops; use bpy.context with background
+). In background blender, ops work if we ensure context overrides. primitive ops work in
+ background with proper context. I'll set active object properly.
+
+Triangle counts: cylinders 16 segs, spheres 12/8. Total small.
+
+Materials: create per component, assign to all objects before join (set active material slot
+). After join, mesh has multiple slots — fine, keep.
+
+Export: bpy.ops.export_scene.gltf(filepath=..., export_format='GLB', export_yup=True,
+ export_apply=True, export_materials='EXPORT').
+
+Also delete default scene objects (cube, light, camera)? Export selected only... gl
+tf exporter exports whole scene by default (use_selection=False). Purge all default objects first.
+
+Let me write the script.
+∴ Thought for 16s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Now I'll write the generator script, switch the model URL, build, and verify.
+────────────────────────────────────────
+
+✍️ Write scripts/generate_office_chair.py  0.2s
+│ scripts/generate_office_chair.py
+│ @@ -0,0 +1,276 @@
+│ +"""Procedurally generate an ergonomic office chair GLB via the Blender Python API.
+│ +
+│ +Run with:
+│ +    blender --background --python scripts/generate_office_chair.py
+│ +
+│ +Outputs public/assets/office_chair_generated.glb with components named
+│ +chair_base, chair_cylinder, chair_seat, chair_backrest,
+│ +chair_armrest_left, chair_armrest_right, all parented under OfficeChairRoot.
+│ +"""
+│ +
+│ +import math
+│ +import os
+│ +
+│ +import bpy
+│ +from mathutils import Vector
+│ +
+│ +OUTPUT_PATH = os.path.join(
+│ +    os.path.dirname(os.path.abspath(__file__)),
+│ +    "..",
+│ +    "public",
+│ +    "assets",
+│ +    "office_chair_generated.glb",
+│ +)
+│ +
+│ +CylinderSpec = tuple  # (start Vector, end Vector, radius)
+│ +
+│ +# ----------------------------------------------------------------------------
+│ +# Material definitions
+│ +# ----------------------------------------------------------------------------
+│ +
+│ +MATERIALS = {
+│ +    "dark_metal": {"base_color": (0.122, 0.133, 0.161, 1.0), "metallic": 0.1, "roughness": 0.5},
+│ +    "chrome": {"base_color": (0.784, 0.804, 0.835, 1.0), "metallic": 0.9, "roughness": 0.2},
+│ +    "fabric": {"base_color": (0.169, 0.176, 0.259, 1.0), "metallic": 0.0, "roughness": 0.85},
+│ +}
+│ +
+│ +
+│ +def make_material(name, spec):
+│ +    mat = bpy.data.materials.new(name)
+│ +    mat.use_nodes = True
+│ +    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+│ +    bsdf.inputs["Base Color"].default_value = spec["base_color"]
+│ +    bsdf.inputs["Metallic"].default_value = spec["metallic"]
+│ +    bsdf.inputs["Roughness"].default_value = spec["roughness"]
+│ +    return mat
+│ +
+│ +
+│ +# ----------------------------------------------------------------------------
+│ +# Geometry helpers (all coordinates are world-space, Blender Z-up, meters)
+│ +# ----------------------------------------------------------------------------
+│ +
+│ +
+│ +def _link_cylinder(radius, start, end, segments=16):
+│ +    """Cylinder whose axis runs from start to end, plus sphere joints."""
+│ +    objs = []
+│ +    start = Vector(start)
+│ +    end = Vector(end)
+│ +    mid = (start + end) / 2.0
+│ +    length = (end - start).length
+│ +    rot = (end - start).to_track_quat("Z", "Y").to_euler()
+│ +    bpy.ops.mesh.primitive_cylinder_add(
+│ +        radius=radius, depth=length, rotation=rot, location=mid,
+│ +        vertices=segments,
+│ +    )
+│ +    objs.append(bpy.context.active_object)
+│ +    for point in (start, end):
+│ +        bpy.ops.mesh.primitive_uv_sphere_add(
+│ +            radius=radius, location=point, segments=16, ring_count=8,
+│ +        )
+│ +        objs.append(bpy.context.active_object)
+│ +    return objs
+│ +
+│ +
+│ +def _vertical_cylinder(radius, center, height, segments=16):
+│ +    bpy.ops.mesh.primitive_cylinder_add(
+│ +        radius=radius, depth=height, location=Vector(center), vertices=segments,
+│ +    )
+│ +    return bpy.context.active_object
+│ … omitted 198 diff line(s) across 1 additional file(s)/section(s)
+🔧 Patch src/sceneRuntime.ts
+│ src/sceneRuntime.ts
+│ @@ -2,7 +2,7 @@
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│
+│  /** URL of the GLB asset served from public/assets. */
+│ -export const MODEL_URL = '/assets/office_chair_ref.glb';
+│ +export const MODEL_URL = '/assets/office_chair_generated.glb';
+│
+│  /** Default camera framing: the chair is ~1.0 m tall, so aim at mid-height. */
+│  export const DEFAULT_CAMERA_POSITION: [number, number, number] = [1.6, 1.15, 2.1];
+💻 $ blender --background --python scripts/generate_office_chair.py  1.2s
+🔧 Patch scripts/generate_office_chair.py
+│ scripts/generate_office_chair.py
+│ @@ -84,7 +84,7 @@
+│      obj.scale = (size[0] / 2.0, size[1] / 2.0, size[2] / 2.0)
+│      bpy.ops.object.transform_apply(scale=True)
+│      bevel = obj.modifiers.new("Bevel", "BEVEL")
+│ -    bevel.width = bevel_width = bevel
+│ +    bevel.width = bevel
+│      bevel.segments = 2
+│      bevel.limit_method = "ANGLE"
+│      bpy.ops.object.modifier_apply(modifier="Bevel")
+💻 $ blender --background --python scripts/generate_office_chair.py | grep -E "generator|Error|Traceback|Saved"  0.6s
+
+────────────────────────────────────────
+Same error? Maybe Blender caches the old script? Or shadowing: parameter named `bevel
+` shadows local var `bevel`. I assign `bevel = obj.modifiers.new(...)` which shadows the parameter
+, then `bevel.width = bevel` — the right side refers to the modifier (already rebound
+). Wait, in Python, `bevel.width = bevel` — RHS `bevel` is now the modifier (local
+ already rebound). Yes! Rename parameter.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+The parameter bevel is shadowed by the modifier variable. Renaming:
+────────────────────────────────────────
+
+🔧 Patch scripts/generate_office_chair.py
+│ scripts/generate_office_chair.py
+│ @@ -78,7 +78,7 @@
+│      return bpy.context.active_object
+│
+│
+│ -def _beveled_box(center, size, bevel):
+│ +def _beveled_box(center, size, bevel_width):
+│      bpy.ops.mesh.primitive_cube_add(size=1, location=Vector(center))
+│      obj = bpy.context.active_object
+│      obj.scale = (size[0] / 2.0, size[1] / 2.0, size[2] / 2.0)
+🔧 Patch scripts/generate_office_chair.py
+│ scripts/generate_office_chair.py
+│ @@ -84,7 +84,7 @@
+│      obj.scale = (size[0] / 2.0, size[1] / 2.0, size[2] / 2.0)
+│      bpy.ops.object.transform_apply(scale=True)
+│      bevel = obj.modifiers.new("Bevel", "BEVEL")
+│ -    bevel.width = bevel
+│ +    bevel.width = bevel_width
+│      bevel.segments = 2
+│      bevel.limit_method = "ANGLE"
+│      bpy.ops.object.modifier_apply(modifier="Bevel")
+💻 $ blender --background --python scripts/generate_office_chair.py | grep -E "generator|Error|Traceback|Saved"  0.9s
+
+────────────────────────────────────────
+Wheels rest at Z=0 ✓, triangles 6764 < 25k ✓. Now check full bbox and validator +
+ build.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ gltf-validator public/assets/office_chair_generated.glb  0.6s
+✗ Exec import subprocess, json, struct [This code is not allowed in an unattended session — it did not run.]
+✍️ Write scripts/_verify_bb.py
+│ scripts/_verify_bb.py
+│ @@ -0,0 +1,14 @@
+│ +import bpy
+│ +bpy.ops.wm.read_factory_settings(use_empty=True)
+│ +bpy.ops.import_scene.gltf(filepath="public/assets/office_chair_generated.glb")
+│ +xs = []; ys = []; zs = []; names = []
+│ +for o in bpy.data.objects:
+│ +    if o.type == "MESH":
+│ +        names.append(o.name)
+│ +        for v in o.data.vertices:
+│ +            w = o.matrix_world @ v.co
+│ +            xs.append(w.x); ys.append(w.y); zs.append(w.z)
+│ +print("NAMES", sorted(names))
+│ +print("BB %.3f %.3f %.3f" % (max(xs)-min(xs), max(ys)-min(ys), max(zs)-min(zs)))
+│ +print("ZMIN %.4f ZMAX %.3f" % (min(zs), max(zs)))
+│ +print("PARENTS", sorted({o.parent.name if o.parent else "-" for o in bpy.data.objects}))
+💻 $ blender --background --python scripts/_verify_bb.py | grep -E "NAMES|BB|ZMIN|PARENTS"  0.7s
+
+────────────────────────────────────────
+All names present, parented under OfficeChairRoot. Bounding: W=0.608 ✓ (0.64±0.08
+), D=0.641 ✓ (0.60±0.08), H=0.847 — target 1.01±0.08 → 0.93 min. Too short! Backrest panel top:
+ center 0.77 + half 0.24 minus recline = ~1.008 in Blender... but imported Z (glTF Y
+-up → Blender import Z?) Height 0.847.
+
+Wait — panel is 0.44 × 0.055 × 0.48; height 0.48, center 0.77, half 0.24 → top 1.01 before
+ recline. Recline reduces top by 0.24·(1-cos8°)≈0.002, negligible. So ZMAX should be ~1
+.008. But 0.847?
+
+Hmm — bevel! The beveled box: cube scaled then bevel with limit ANGLE... bevel applied
+ at width 0.018, fine. But wait — in _beveled_box, I scale the object then transform_apply,
+ then bevel... but the bevel happened? Let me reconsider: maybe _beveled_box applied
+ to panel worked. Then why 0.847 max?
+
+Check: 0.77 + 0.24 = 1.01. ZMAX=0.847... 0.847-0.77 = 0.077? That's way off. Hmm, maybe the panel
+'s bevel modifier with ANGLE limit removed bevel... no, that doesn't shrink.
+
+Wait, actually — modifier_apply on the panel: I applied scale BEFORE adding bevel, ok
+. But then I set rotation AFTER modifier apply. Then join: join_parts uses bpy.ops.object.join.
+ But the panel has rotation — the join bakes it? Actually join bakes transforms of non-active objects
+ into vertex positions, yes.
+
+Hmm, but maybe the issue: modifier_apply in background mode with rotation later —
+ fine. Let me actually check chair_backrest z extent in Blender. Quick debug.
+
+Actually wait — maybe the issue is _beveled_box scale: primitive_cube_add(size=1) gives
+ cube of side 1, scale 0.24 → 0.48 ✓. But modifier_apply of bevel with segments=2 and
+ ANGLE limit... cube after transform_apply: the scale application — vertices at ±0.24
+. Bevel width 0.018. Fine.
+
+Alternatively, ZMAX=0.847 might come from... armrest tops 0.665+0.0125=0.677. Backrest spine
+ top 0.72+0.018=0.738. Panel top should be 1.01. So panel seems smaller: 0.847-...
+ hmm if panel got beveled heavily? Or join moved geometry? Let me debug: check chair_backrest z
+ range in the export directly.
+∴ Thought for 4s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Height is 0.847 m — short of the 1.01 m target. Let me debug the backrest geometry:
+────────────────────────────────────────
+
+💻 $ blender --background --python scripts/generate_office_chair.py + 2 commands  1.5s
+
+────────────────────────────────────────
+Everything is half size! dims of chair_seat 0.240×0.230×0.032 — should be 0.48×0.
+46×0.065. Exactly half. Why? Ah — beveled box: primitive_cube_add(size=1) creates a
+ cube of size 1 (side length 1 → ±0.5). scale = size/2 → e.g. 0.24. 0.5*0.24=0.12
+ half-extent → 0.24 side. Right, I halved twice: cube size=1 means side 1, vertices
+ ±0.5. Scaling by size/2 gives side size/2. Fix: scale = size (not size/2). Wait cube
+ size 1 → dimension 1. To get dimension 0.48, scale 0.48. Yes, remove /2.
+
+Similarly cylinder radius/depth are correct dims (chair_base 0.608 X — legs reach 0.
+29+0.016+wheel... fine). chair_cylinder 0.09 X? Mounting block 0.18→0.090 half. So
+ only _beveled_box affected. chair_backrest dims 0.220 X — panel 0.44→0.22 half, consistent
+.
+
+Fix scale to size (full).
+∴ Thought for 2s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+All beveled boxes are half-size — primitive_cube_add(size=1) is already a 1 m cube, so I halved twice. Fixing:
+────────────────────────────────────────
+
+🔧 Patch scripts/generate_office_chair.py
+│ scripts/generate_office_chair.py
+│ @@ -81,7 +81,7 @@
+│  def _beveled_box(center, size, bevel_width):
+│      bpy.ops.mesh.primitive_cube_add(size=1, location=Vector(center))
+│      obj = bpy.context.active_object
+│ -    obj.scale = (size[0] / 2.0, size[1] / 2.0, size[2] / 2.0)
+│ +    obj.scale = (size[0], size[1], size[2])
+│      bpy.ops.object.transform_apply(scale=True)
+│      bevel = obj.modifiers.new("Bevel", "BEVEL")
+│      bevel.width = bevel_width
+💻 $ blender --background --python scripts/generate_office_chair.py | grep -E "generator" + 2 commands  1.4s
+
+────────────────────────────────────────
+BB: W 0.635 (0.64±0.08 ✓), D 0.671 (0.60±0.08 → max 0.68 ✓, barely), H 0.967 (1.01
+±0.08 → 0.93–1.09 ✓). ZMIN 0 ✓. Names ✓, parented ✓, validator 0 errors ✓, 6764 tr
+is ✓.
+
+Depth 0.671 is within 0.60±0.08 (≤0.68) but tight. Comes from backrest +0.315 and
+ wheels/stem -0.263. Acceptable but maybe reduce a bit? It's within tolerance. Fine
+.
+
+Now build.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+All checks pass. Now the build:
+────────────────────────────────────────
+
+💻 $ rm scripts/_verify_bb.py + 1 command  1.6s
+
+────────────────────────────────────────
+Done. Also run lint quickly? Spec says verify build only. Fine, quick lint is cheap.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ npm run lint  1.1s
+
+────────────────────────────────────────
+☤ Hermes
+Evolution 02 complete. All deliverables verified:
+
+1. scripts/generate_office_chair.py — Blender bpy generator producing the 6 named components (chair_base, chair_cylinder, chair_seat, chair_backrest, chair_armrest_left/right) as single joined meshes with the specified PBR materials (dark metal #1F2229, chrome #C8CDD5, fabric #2B2D42 with correct metallic/roughness), all parented under an OfficeChairRoot empty. Runs cleanly via blender --background --python scripts/generate_office_chair.py.
+
+2. public/assets/office_chair_generated.glb — exported with export_format='GLB', export_yup=True, export_apply=True, export_materials='EXPORT'.
+
+3. Web integration — src/sceneRuntime.ts:5 MODEL_URL now points to /assets/office_chair_generated.glb; all V0/V1 features (fabric presets, camera presets, annotations, debug handle) untouched since they key off node names that match the generated asset.
+
+Verification results (measured by re-importing the exported GLB into Blender):
+- Node names: exactly the 6 contract names, all parented under OfficeChairRoot- Bounding box: W 0.635 m, D 0.671 m, H 0.967 m — all within 0.64/0.60/1.01 ±0.08 m
+- Grounding: min Z = 0.0000 (wheel bottoms rest exactly on the ground plane, centered at origin)
+- Triangles: 6,764 (< 25,000); transforms applied, normals recalculated outward
+- gltf-validator: 0 errors, 0 warnings- npm run build: exit 0 (chunk-size warning only, pre-existing); npm run lint: cleanTwo bugs fixed along the way: a variable-shadowing error in the bevel helper (modifier overwrote the width parameter) and a double-halving of cube dimensions (primitive_cube_add(size=1) is already a 1 m cube).
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-19188749a1036d751f6d717776659f9d2e10fe5423d16a09ea254f052875c652
+
+Session:        local-19188749a1036d751f6d717776659f9d2e10fe5423d16a09ea254f052875c652
+Duration:       1m 12s
+Messages:       40 (1 user, 38 tool calls)

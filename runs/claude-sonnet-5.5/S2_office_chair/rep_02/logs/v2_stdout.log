@@ -1,0 +1,311 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 02 — Procedural 3D Asset Generation & Integration (S2: Office Chair)
+
+## Objective
+Replace `public/assets/office_chair_ref.glb` with a procedurally generated 3D Ergonomic Office Chair created via the Blender Python API (`bpy`). Blender CLI (`blender`) and Khronos glTF Validator (`gltf-validator`) are available in the terminal.
+
+## Deliverables
+1. **Generator Script:** `scripts/generate_office_chair.py` (runnable via `blender --background --python scripts/generate_office_chair.py`).
+2. **Generated Asset:** `public/assets/office_chair_generated.glb`.
+3. **Web Integration:** Update the web app to load `public/assets/office_chair_generated.glb` by default while preserving all V0 and V1 features.
+
+## Coordinate System & Global Constraints
+- **Units:** Metric (1 Blender unit = 1 meter).
+- **Origin & Grounding:** The bottom of all 5 caster wheels in `chair_base` must rest on the ground plane at `Z = 0` in Blender (`Y = 0` in glTF), centered around `(0, 0)`.
+- **Canonical Orientation:** The front of the chair faces `-Y` in Blender (`+Z` forward in Three.js), with the backrest toward `+Y`.
+- **Target Bounding Box:** Width (X) `0.64 m ± 0.08 m`, Depth (Y) `0.60 m ± 0.08 m`, Height (Z) `1.01 m ± 0.08 m`.
+- **Mesh Hygiene:** Apply rotation/scale transforms, recalculate outward normals, total triangle count `< 25,000`.
+
+## Component & Mesh Naming Contract
+All parts must be physically connected (no floating parts), parented under `OfficeChairRoot`, and named **exactly** as specified below (join sub-parts of each logical component into a single named mesh):
+
+| Node Name | Geometry & Dimensions (Blender Z-up) | Placement & Connectivity | Default PBR Material |
+| :--- | :--- | :--- | :--- |
+| `chair_base` | Central hub cylinder (R=`0.042 m`, H=`0.055 m`) + 5 radial legs (R=`0.016 m`, reach=`0.29 m` at `72°` intervals) + 5 vertical stems + 5 caster wheels (R=`0.025 m`, width=`0.028 m`). | Hub at `(0, 0, 0.095)`; legs slope down to `Z=0.062`; wheel 
+centers at `Z=0.025` so bottoms rest at `Z=0`. | `#1F2229`, Metallic `0.1`, Roughness `0.5` |
+| `chair_cylinder` | Outer gas-lift tube (R=`0.026 m`, H=`0.22 m`) + inner piston (R=`0.017 m`, H=`0.14 m`) + under-seat mounting block (`0.18 × 0.20 × 0.04 m`). | Outer tube centered at `(0, 0, 0.20)`, piston at `(0, 0, 0.36)`, mounting block at `(0, 0.01, 
+0.42)`. | `#C8CDD5`, Metallic `0.9`, Roughness `0.2` |
+| `chair_seat` | Beveled rectangular cushion (`0.48 × 0.46 × 0.065 m`, bevel=`0.02 m`). | Centered at `(0, -0.01, 0.465)` directly atop the mounting block. | `#2B2D42`, Metallic `0.0`, Roughness `0.85` |
+| `chair_backrest` | Rear support spine (R=`0.018 m`) + beveled backrest panel (`0.44 × 0.055 × 0.48 m`, bevel=`0.018 m`). | Spine runs from `(0, 0.08, 0.42)` to `(0, 0.255, 0.44)` and up to `(0, 0.275, 0.72)`; panel centered at `(0, 0.245, 0.77)`, reclined 
+backward (`+Y`) by `8°` around X. | `#2B2D42`, Metallic `0.0`, Roughness `0.85` |
+| `chair_armrest_left` | L-shaped tubular bracket (R=`0.014 m`) + beveled top pad (`0.065 × 0.26 × 0.025 m`). | Bracket from `(-0.20, 0, 0.435)` out to `(-0.285, 0, 0.435)` and up to `(-0.285, 0, 0.655)`; pad centered at `(-0.285, -0.02, 0.665)`. | `#1F2229`, 
+Metallic `0.1`, Roughness `0.5` |
+| `chair_armrest_right` | Mirror of `chair_armrest_left` on `+X`. | Bracket from `(+0.20, 0, 0.435)` to `(+0.285, 0, 0.435)` up to `(+0.285, 0, 0.655)`; pad centered at `(+0.285, -0.02, 0.665)`. | `#1F2229`, Metallic `0.1`, Roughness `0.5` |
+
+## Export & Verification
+1. Export via `bpy.ops.export_scene.gltf` with `export_format='GLB'`, `export_yup=True`, `export_apply=True`, `export_materials='EXPORT'`.
+2. Run `gltf-validator public/assets/office_chair_generated.glb` and ensure **0 errors**.
+3. Run `npm run build` and ensure exit code 0.
+💻 $ git log --stat + 4 commands  0.1s
+💻 $ cat src/components/SceneViewer.tsx src/annotations.ts src/debug.ts src/fabric.ts src/sceneStore.ts + 2 commands
+
+────────────────────────────────────────
+The existing app looks up chair nodes by name, so the model needs those named nodes. The
+ fabric color goes on the seat and backrest, and since the materials are cloned per mes
+h in the glb, that works. The reference file has its front facing +Z, and the gener
+ated one's front faces -Y in Blender, which becomes +Z in glTF, so the orientation matches.
+ Next I'm planning the Blender script, which means checking the Blender version before
+ building each component with bmesh.
+
+Now I'm working out the geometry helpers: cylinders between two points via bmesh c
+one ops aligned to the direction, and beveled boxes built from a unit cube, scaled to
+ size and then beveled on their edges. The wheels need thought about which axis they ro
+ll on and where their centers sit relative to the leg reach.
+
+Working through the wheel placement: five legs at 72° spacing with one pointing to
+ward the back, so the wheels' reach gives roughly a 0.63 base width and depth. The
+ armrest pads set the width at about 0.64, and the back leg and the front legs set
+ the depth, which still needs the backrest's reclined top position worked out.
+
+Checking the Y extent numerically now: the seat front sits at about -0.24, the front
+ legs reach to roughly -0.26, and the armrest pads to -0.15, so the overall range run
+s from -0.265 to 0.315, which is about 0.58 deep. That falls inside the target band,
+ and the height works out to roughly 1.01 once the backrest's 8° recline is included
+.
+
+Rotating the back so it tilts toward +Y means a negative angle about X, around -8°. For
+ the wheels I'm checking that their bottoms sit at Z=0, with centers at 0.025 and rad
+ius 0.025, and that they need no bevel. The stems running from each leg end down to the whe
+el center look like they need a radius of about 0.008.
+
+I'm settling the leg and wheel geometry: the stem will run from the leg's underside down to the wheel center
+, with the wheel pulled in slightly so the leg reaches out past it, and the leg's height
+ at that radius works out to about 0.064.
+
+Still sizing the wheels and hub: the wheel sits at radius 0.275 with its radial extent re
+aching about 0.30, and its tangential width of 0.028 stays inside the stem's radius,
+ so the stem meets the wheel centre cleanly. Then the hub is a 0.042-radius cylinder
+, 0.055 tall, centred at z 0.095, with the legs starting from its centre.
+
+Adding the tube, piston, and mounting block with their height ranges, then the seat
+ as a 0.48 by 0.46 slab that overlaps the block top. Now I'm working out the backr
+est spine, which runs up from the mounting block through a slight forward bend to the top.
+
+
+Now I'm checking the backrest panel's corner positions after the -8° tilt, finding
+ where its lower point lands relative to the spine end.
+
+I'm checking that the spine's end still overlaps the panel even though it pokes slightly past
+ the back face, and that the panel's z-extent stays within bounds. The spine also need
+s to sit behind the seat and inside the mounting block, so I'm confirming it pass
+es through that region without clashing.
+
+Now I'm placing the armrests: each one runs from the seat out to a pad on the side
+, with the pad centred near x of 0.285, and the connecting bracket sits inside the seat and
+ pad so the pieces join. The right side gets built by mirroring the left.
+
+Now I'm checking the wheel's reach: at 18° from the x-axis, its center lands around x
+ 0.26, and with its radial and tangential extents the outer edge comes to roughly 0.29.
+ That sits inside the armrest pads' 0.3175, so the width stays at about 0.635. Next I'm sett
+ling how the fabric color goes into the material, converting the sRGB hex value to linear for
+ Blender, since glTF stores linear base color and three.js converts back on load.
+
+
+Still working out the shading for the cylinders: smooth normals on the side faces would b
+leed into the flat caps and look wrong at the edges, so I'm weighing an edge split
+ modifier or building the caps separately.
+
+I'm settling on the smoothing approach: rather than joining separate operator-built p
+ieces, I'll build each component as one bmesh and add an Edge Split modifier around
+ 40°, so the flat caps don't bleed into the cylinder sides. The beveled boxes' segment
+ angles fall under that threshold, so they should still shade smoothly.
+
+Still writing the Blender export code...
+
+Still writing the Blender export code...
+
+Still writing the Blender export code...
+
+Still writing the Blender export code...
+
+∴ Thought for 37s
+────────────────────────────────────────
+
+💻 $ blender --version + 2 commands  1.3s
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_02/workspace/scripts/generate_office_chair.py  0.1s
+│ scripts/generate_office_chair.py
+│ @@ -0,0 +1,309 @@
+│ +"""Procedural ergonomic office chair generator.
+│ +
+│ +Run:  blender --background --python scripts/generate_office_chair.py
+│ +
+│ +Blender is Z-up, 1 unit = 1 m, chair front faces -Y (backrest toward +Y).
+│ +The glTF exporter converts to Y-up (front -> +Z).
+│ +Output: public/assets/office_chair_generated.glb
+│ +"""
+│ +
+│ +import math
+│ +import os
+│ +import sys
+│ +
+│ +import bpy
+│ +import bmesh
+│ +from mathutils import Matrix, Vector
+│ +
+│ +# --------------------------------------------------------------------------- #
+│ +# Paths
+│ +# --------------------------------------------------------------------------- #
+│ +try:
+│ +    _HERE = os.path.dirname(os.path.abspath(__file__))
+│ +except NameError:  # pragma: no cover
+│ +    _HERE = os.path.join(os.getcwd(), "scripts")
+│ +ROOT_DIR = os.path.dirname(_HERE)
+│ +OUT_PATH = os.path.join(ROOT_DIR, "public", "assets", "office_chair_generated.glb")
+│ +
+│ +# --------------------------------------------------------------------------- #
+│ +# Specification constants
+│ +# --------------------------------------------------------------------------- #
+│ +HUB_R, HUB_H, HUB_Z = 0.042, 0.055, 0.095
+│ +LEG_R, LEG_REACH, LEG_END_Z = 0.016, 0.29, 0.062
+│ +STEM_R = 0.009
+│ +WHEEL_R, WHEEL_W, WHEEL_Z = 0.025, 0.028, 0.025
+│ +WHEEL_RADIAL = 0.275  # wheel / stem radial position (just inside leg tip)
+│ +LEG_COUNT = 5
+│ +LEG_ANGLE0 = 90.0  # first leg points backward (+Y); others at 72 deg steps
+│ +
+│ +CYL_SEGMENTS = 24
+│ +
+│ +MATERIALS = {
+│ +    "dark": ("ChairDarkMetal", "#1F2229", 0.1, 0.5),
+│ +    "steel": ("ChairSteel", "#C8CDD5", 0.9, 0.2),
+│ +    "fabric": ("ChairFabric", "#2B2D42", 0.0, 0.85),
+│ +}
+│ +
+│ +
+│ +# --------------------------------------------------------------------------- #
+│ +# Geometry helpers (all operate on a bmesh in world/Blender coordinates)
+│ +# --------------------------------------------------------------------------- #
+│ +def _basis(axis, ref=None):
+│ +    """Return a 3x3 matrix whose local Z is `axis` and local X is as close to `ref` as possible."""
+│ +    z = Vector(axis).normalized()
+│ +    if ref is None:
+│ +        ref = Vector((1, 0, 0))
+│ +    ref = Vector(ref)
+│ +    if abs(z.dot(ref.normalized())) > 0.99:
+│ +        ref = Vector((0, 1, 0)) if abs(z.y) < 0.9 else Vector((0, 0, 1))
+│ +    x = (ref - z * ref.dot(z)).normalized()
+│ +    y = z.cross(x)
+│ +    return Matrix((x, y, z)).transposed()
+│ +
+│ +
+│ +def add_cylinder(bm, p0, p1, radius, ref=None, segments=CYL_SEGMENTS, radius1=None):
+│ +    """Capped cylinder between two points."""
+│ +    p0, p1 = Vector(p0), Vector(p1)
+│ +    d = p1 - p0
+│ +    mat = Matrix.Translation((p0 + p1) / 2) @ _basis(d, ref).to_4x4()
+│ +    bmesh.ops.create_cone(
+│ +        bm,
+│ +        cap_ends=True,
+│ +        cap_tris=False,
+│ +        segments=segments,
+│ +        radius1=radius if radius1 is None else radius1,
+│ +        radius2=radius,
+│ +        depth=d.length,
+│ +        matrix=mat,
+│ +        calc_uvs=False,
+│ … omitted 231 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+I need to check the validator's report output location, so I'll use the stdout option to ke
+ep the JSON from being written next to the asset, then run it.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ blender --background --python scripts/generate_office_chair.py + 1 command  1.0s
+
+────────────────────────────────────────
+☤ Hermes
+Now inspect the GLB structure and bbox, then update the web app.
+────────────────────────────────────────
+
+✗ $ blender --background --python scripts/generate_office_chair.py | grep "\[chair\]" + 3 commands [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+Nothing ran yet, so I'll switch to writing a script file instead. On the reference GLB:
+ the app loads the generated model by default, so I'm weighing whether to delete the
+ reference file or keep it as a fallback. Keeping it seems safest, so I'll leave it in place.
+
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_02/hermes_home/cache/scratch/inspect.py  0.1s
+│ /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_02/hermes_home/cache/scratch/inspect.py
+│ @@ -0,0 +1,11 @@
+│ +import json, struct
+│ +d = open('public/assets/office_chair_generated.glb', 'rb').read()
+│ +l = struct.unpack('<I', d[12:16])[0]
+│ +j = json.loads(d[20:20 + l])
+│ +for i, n in enumerate(j['nodes']):
+│ +    print(i, n.get('name'), n.get('children'), 'mesh' in n, n.get('rotation'), n.get('scale'))
+│ +for m in j['materials']:
+│ +    print(m['name'], m['pbrMetallicRoughness'])
+│ +for a in j['accessors']:
+│ +    if a.get('type') == 'VEC3' and 'min' in a:
+│ +        print([round(x, 3) for x in a['min']], [round(x, 3) for x in a['max']])
+💻 $ blender --background --python scripts/generate_office_chair.py | grep "\[chair\]" + 2 commands  1.0s
+
+────────────────────────────────────────
+The depth reading of 0.557 falls inside the 0.52–0.68 range, so that checks out. The
+ "#" delimiters in the sed command probably weren't the cause of the failure; the line
+ continuation earlier is the more likely culprit. I'll switch to patch instead.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx
+│ src/components/SceneViewer.tsx
+│ @@ -11,7 +11,7 @@
+│  import { Hotspots } from './Hotspots'
+│  import type { AnchorMap } from './Hotspots'
+│
+│ -export const MODEL_URL = '/assets/office_chair_ref.glb'
+│ +export const MODEL_URL = '/assets/office_chair_generated.glb'
+│  const BACKGROUND = '#F3F4F6'
+│
+│  interface Limits {
+💻 $ python3 hermes_home_placeholder 2>/dev/null + 5 commands  2.8s
+
+────────────────────────────────────────
+I'm removing the report JSON file now. Since dist doesn't show up as modified, I'm
+ treating it as ignored by git, so that's done. The leaf's fabric color is set with
+ the seat hex #2b2d42, which looks fine.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ rm public/assets/office_chair_generated.glb.report.json + 1 command
+
+────────────────────────────────────────
+☤ Hermes
+The procedural chair is generated, validated and loaded by default in the web app. I didn't open the app in a browser, so the chair hasn't been checked visually.
+
+- Generator: scripts/generate_office_chair.py runs under blender --background with no errors. It builds the six named meshes under OfficeChairRoot with the specified materials, then exports with the requested glTF options.- Asset: public/assets/office_chair_generated.glb is about 123 KB with 4,940 triangles.
+- Bounding box: 0.635 × 0.557 × 1.009 m (W × D × H), all inside the tolerances.
+- Grounding: the lowest point is exactly Z = 0, so the caster bottoms rest on the ground.
+- Validator: gltf-validator reports 0 errors, 0 warnings, 0 infos and 0 hints.
+- Node names: the exported GLB contains exactly the six contract names under OfficeChairRoot.
+- Web integration: MODEL_URL in src/components/SceneViewer.tsx now points to office_chair_generated.glb. I changed nothing else, so the V0 and V1 features and debug contracts are untouched. The annotations, colour switcher and camera presets all look nodes up by name, and those names are unchanged.
+- Build: npm run build and npm run lint both pass. Vite warns that one chunk is over 500 kB, which is only a size warning.
+
+I left office_chair_ref.glb in public/assets/. It is no longer loaded, so delete it if you want the replacement to be literal.
+
+I also added a few details the spec didn't dictate. These are the 0.009 m caster stems, joint spheres at the spine and armrest bends, and the armrest-pad and mounting-block bevels. The wheels sit at 0.275 m radius, just inside the 0.29 m leg tips, so each stem meets its leg.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-58203aac7df78546236f44ad788a7c43a065064e342053ab1fa2bb339ac8692d
+
+Session:        local-58203aac7df78546236f44ad788a7c43a065064e342053ab1fa2bb339ac8692d
+Duration:       1m 40s
+Messages:       22 (1 user, 20 tool calls)

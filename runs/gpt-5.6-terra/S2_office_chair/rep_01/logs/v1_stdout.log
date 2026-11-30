@@ -1,0 +1,749 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S2: Office Chair)
+
+## Objective
+Extend the V0 Office Chair viewer with per-part fabric color customization, 3D hotspot annotations, and camera view presets. All V0 features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 fabric finish presets:
+     - Charcoal Fabric (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Crimson Fabric (`#c1121f`) — button `data-testid="color-preset-crimson"`
+     - Sage Fabric (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`chair_seat`** and **`chair_backrest`**. Do NOT alter `chair_base`, `chair_cylinder`, `chair_armrest_left`, or `chair_armrest_right`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of these GLB nodes:
+     - `chair_seat` — ID: `ann-seat`, Label: `"Contoured Seat"` (`data-testid="hotspot-ann-seat"`)
+     - `chair_backrest` — ID: `ann-backrest`, Label: `"Lumbar Backrest"` (`data-testid="hotspot-ann-backrest"`)
+     - `chair_base` — ID: `ann-base`, Label: `"5-Star Caster Base"` (`data-testid="hotspot-ann-base"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top (`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+💻 $ git status --short + 2 commands  0.1s
+📖 Read package.json
+🔎 Grep __SCENE_DEBUG__|data-testid|chair_seat|OrbitControls
+📖 Read App.tsx
+📖 Read SceneViewer.tsx
+📖 Read ControlPanel.tsx
+📖 Read debug.ts
+📖 Read App.css
+📖 Read index.css
+💻 $ find src public -type f + 2 commands
+📖 Read sceneConfig.ts
+
+────────────────────────────────────────
+**Patching SceneViewer**
+
+I’m considering how to properly import SceneViewer and related utilities. I think
+ the handle applies Fabric to `handlesRef.current.scene` correctly, and that’s good
+! My useEffect for ChairModel should activate when the scene or props update, so I
+ need to debug that closely. It might be wise to import Annotation types, keeping
+ the const as well. Should I use onAnnotations? Let's move forward with patching Scene
+Viewer and see how it goes!
+∴ Thought for 1s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -1,16 +1,69 @@
+│ -import { OrbitControls, useGLTF } from '@react-three/drei';
+│ +import { Html, OrbitControls, useGLTF } from '@react-three/drei';
+│  import { useThree } from '@react-three/fiber';
+│  import { useEffect, useMemo, useRef } from 'react';
+│  import type { Camera, Material, Object3D } from 'three';
+│ -import { Color, Mesh } from 'three';
+│ +import { Box3, Color, Mesh, Vector3 } from 'three';
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│  import { DEFAULT_CAMERA_POSITION, DEFAULT_CONTROLS_TARGET, MODEL_URL } from './sceneConfig';
+│
+│ +export type CameraPreset = 'front' | 'side' | 'top' | null;
+│ +
+│ +export interface Annotation {
+│ +  id: string;
+│ +  targetNode: string;
+│ +  label: string;
+│ +  description: string;
+│ +}
+│ +
+│ +export const ANNOTATIONS: Annotation[] = [
+│ +  {
+│ +    id: 'ann-seat',
+│ +    targetNode: 'chair_seat',
+│ +    label: 'Contoured Seat',
+│ +    description: 'A gently contoured cushion distributes pressure for comfortable, supported seating.',
+│ +  },
+│ +  {
+│ +    id: 'ann-backrest',
+│ +    targetNode: 'chair_backrest',
+│ +    label: 'Lumbar Backrest',
+│ +    description: 'The supportive backrest is shaped to encourage a natural seated posture.',
+│ +  },
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'chair_base',
+│ +    label: '5-Star Caster Base',
+│ +    description: 'A stable five-point base provides smooth mobility and dependable support.',
+│ +  },
+│ +];
+│ +
+│ +const CAMERA_PRESETS: Record<Exclude<CameraPreset, null>, { position: [number, number, number]; target: [number, number, number] }> = {
+│ +  front: { position: [0, -2.8, 1.1], target: [0, 0, 0.52] },
+│ +  side: { position: [2.8, 0, 1.05], target: [0, 0, 0.52] },
+│ +  top: { position: [0, 0, 3.25], target: [0, 0, 0.42] },
+│ +};
+│ +
+│  interface SceneViewerProps {
+│    resetVersion: number;
+│ +  cameraPreset: CameraPreset;
+│ +  fabricColor: string;
+│ +  annotationsVisible: boolean;
+│ +  onAnnotationSelect: (annotation: Annotation) => void;
+│    onCameraChange: (camera: Camera | null, controls: OrbitControlsImpl | null) => void;
+│    onModelChange: (scene: Object3D | null) => void;
+│    onModelLoaded: () => void;
+│ +}
+│ +
+│ +export function applyFabricColor(scene: Object3D | null, hex: string) {
+│ +  if (!scene) return;
+│ +
+│ +  for (const nodeName of ['chair_seat', 'chair_backrest']) {
+│ +    const node = scene.getObjectByName(nodeName);
+│ +    if (!(node instanceof Mesh)) continue;
+│ +    const materials = Array.isArray(node.material) ? node.material : [node.material];
+│ +    materials.forEach((material) => {
+│ +      if ('color' in material && material.color instanceof Color) material.color.set(hex);
+│ +    });
+│ +  }
+│  }
+│
+│  function cloneMaterials(scene: Object3D): Object3D {
+│ @@ -27,10 +80,49 @@
+│    return cloned;
+│  }
+│
+│ -function ChairModel({ onModelChange, onModelLoaded }: Pick<SceneViewerProps, 'onModelChange' | 'onModelLoaded'>) {
+│ +function AnnotationHotspots({ chair, visible, onSelect }: { chair: Object3D; visible: boolean; onSelect: (annotation: Annotation) => void }) {
+│ +  const positions = useMemo(() => {
+│ … omitted 112 diff line(s) across 1 additional file(s)/section(s)
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/components/ControlPanel.tsx
+│ src/components/ControlPanel.tsx
+│ @@ -1,12 +1,57 @@
+│ +import type { CameraPreset } from './SceneViewer';
+│ +
+│  interface ControlPanelProps {
+│    onResetCamera: () => void;
+│ +  onFabricColorChange: (color: string) => void;
+│ +  onCameraPreset: (preset: CameraPreset) => void;
+│ +  annotationsVisible: boolean;
+│ +  onToggleAnnotations: () => void;
+│  }
+│
+│ -export default function ControlPanel({ onResetCamera }: ControlPanelProps) {
+│ +const FABRIC_PRESETS = [
+│ +  { name: 'Charcoal Fabric', color: '#2b2d42', testId: 'color-preset-charcoal' },
+│ +  { name: 'Crimson Fabric', color: '#c1121f', testId: 'color-preset-crimson' },
+│ +  { name: 'Sage Fabric', color: '#4f772d', testId: 'color-preset-sage' },
+│ +];
+│ +
+│ +export default function ControlPanel({ onResetCamera, onFabricColorChange, onCameraPreset, annotationsVisible, onToggleAnnotations }: ControlPanelProps) {
+│    return (
+│      <aside className="control-panel" aria-label="Viewer controls">
+│ -      <p className="control-label">3D viewer</p>
+│ -      <p className="control-hint">Drag to orbit · Scroll to zoom</p>
+│ +      <div>
+│ +        <p className="control-label">3D viewer</p>
+│ +        <p className="control-hint">Drag to orbit · Scroll to zoom</p>
+│ +      </div>
+│ +
+│ +      <div className="control-section" data-testid="color-switcher">
+│ +        <p className="control-section-label">Fabric finish</p>
+│ +        <div className="preset-row">
+│ +          {FABRIC_PRESETS.map((preset) => (
+│ +            <button
+│ +              key={preset.color}
+│ +              className="color-preset"
+│ +              data-testid={preset.testId}
+│ +              type="button"
+│ +              onClick={() => onFabricColorChange(preset.color)}
+│ +            >
+│ +              <span className="color-swatch" style={{ backgroundColor: preset.color }} aria-hidden="true" />
+│ +              {preset.name}
+│ +            </button>
+│ +          ))}
+│ +        </div>
+│ +      </div>
+│ +
+│ +      <div className="control-section">
+│ +        <p className="control-section-label">Camera view</p>
+│ +        <div className="preset-row camera-row">
+│ +          <button data-testid="cam-preset-front" className="view-preset" type="button" onClick={() => onCameraPreset('front')}>Front</button>
+│ +          <button data-testid="cam-preset-side" className="view-preset" type="button" onClick={() => onCameraPreset('side')}>Side</button>
+│ +          <button data-testid="cam-preset-top" className="view-preset" type="button" onClick={() => onCameraPreset('top')}>Top</button>
+│ +        </div>
+│ +      </div>
+│ +
+│ +      <button className="annotation-toggle" data-testid="toggle-annotations-btn" onClick={onToggleAnnotations} type="button" aria-pressed={annotationsVisible}>
+│ +        {annotationsVisible ? 'Hide annotations' : 'Show annotations'}
+│ +      </button>
+│        <button className="reset-button" data-testid="reset-camera-btn" onClick={onResetCamera} type="button">
+│          <span aria-hidden="true">↺</span>
+│          Reset camera
+
+────────────────────────────────────────
+**Adjusting app imports and state**
+
+I need to modify the imports, state handlers, and component props in the app. It's
+ essential to figure out how to do that effectively while managing the debug process
+. I’ll likely need to use a patch to implement these changes smoothly. It's kind of
+ a technical task, but I want to make sure everything flows well and works as intended
+. Let's ensure that everything is set up properly for optimal performance!
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -6,7 +6,8 @@
+│  import './App.css';
+│  import ControlPanel from './components/ControlPanel';
+│  import ErrorBoundary from './components/ErrorBoundary';
+│ -import SceneViewer from './components/SceneViewer';
+│ +import SceneViewer, { ANNOTATIONS, applyFabricColor } from './components/SceneViewer';
+│ +import type { Annotation, CameraPreset } from './components/SceneViewer';
+│  import { DEFAULT_CAMERA_POSITION, DEFAULT_CONTROLS_TARGET, MODEL_URL } from './components/sceneConfig';
+│  import type { SceneDebugHandle } from './types/debug';
+│  import { useGLTF } from '@react-three/drei';
+
+────────────────────────────────────────
+**Debugging component setup**
+
+I'm focused on applying the main sections and adding state lines and handlers. I think
+ the debugging will depend on whether annotations are visible, which might affect
+ the custom call. I’m not sure if I need to import ANNOTATIONS—maybe that's unnecessary
+? It seems I could define the Detail Card component outside and add it after the loader
+, which feels like a logical patch to perform. Let's see how that plays out!
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -37,6 +37,17 @@
+│        <span className="loading-ring" aria-hidden="true" />
+│        Loading chair model
+│      </div>
+│ +  );
+│ +}
+│ +
+│ +function AnnotationDetail({ annotation, onClose }: { annotation: Annotation; onClose: () => void }) {
+│ +  return (
+│ +    <section className="annotation-detail" data-testid="annotation-detail" aria-live="polite">
+│ +      <button className="detail-close" type="button" onClick={onClose} aria-label="Close annotation detail">×</button>
+│ +      <p className="control-section-label">Chair detail</p>
+│ +      <h2>{annotation.label}</h2>
+│ +      <p>{annotation.description}</p>
+│ +    </section>
+│    );
+│  }
+│
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -64,6 +64,10 @@
+│    const [resetVersion, setResetVersion] = useState(0);
+│    const [attempt, setAttempt] = useState(0);
+│    const [loading, setLoading] = useState(true);
+│ +  const [fabricColor, setFabricColor] = useState('#2b2d42');
+│ +  const [annotationsVisible, setAnnotationsVisible] = useState(false);
+│ +  const [selectedAnnotation, setSelectedAnnotation] = useState<Annotation | null>(null);
+│ +  const [cameraPreset, setCameraPreset] = useState<CameraPreset>(null);
+│
+│    const onModelLoaded = useCallback(() => {
+│      modelLoaded.current = true;
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -98,6 +98,21 @@
+│      setAttempt((value) => value + 1);
+│    }, []);
+│
+│ +  const changeFabricColor = useCallback((color: string) => {
+│ +    applyFabricColor(handlesRef.current.scene, color);
+│ +    setFabricColor(color);
+│ +  }, []);
+│ +
+│ +  const toggleAnnotations = useCallback(() => {
+│ +    setAnnotationsVisible((visible) => !visible);
+│ +    setSelectedAnnotation(null);
+│ +  }, []);
+│ +
+│ +  const resetCamera = useCallback(() => {
+│ +    setCameraPreset(null);
+│ +    setResetVersion((value) => value + 1);
+│ +  }, []);
+│ +
+│    useEffect(() => {
+│      const handles = handlesRef.current;
+│      const debug: SceneDebugHandle = {
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -138,7 +138,7 @@
+│          if (!material || !('color' in material) || !(material.color instanceof Color)) return null;
+│          return `#${material.color.getHexString()}`;
+│        },
+│ -      getActiveAnnotations: () => [],
+│ +      getActiveAnnotations: () => ANNOTATIONS.map(({ id, targetNode }) => ({ id, targetNode, visible: annotationsVisible })),
+│        isModelLoaded: () => modelLoaded.current,
+│        getLastError: () => lastError.current,
+│      };
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -147,10 +147,7 @@
+│      return () => {
+│        if (window.__SCENE_DEBUG__ === debug) delete window.__SCENE_DEBUG__;
+│      };
+│ -  }, []);
+│ -
+│ -  return (
+│ -    <ErrorBoundary key={attempt} onError={onSceneError} onRetry={retryScene}>
+│ +  }, [annotationsVisible]); key={attempt} onError={onSceneError} onRetry={retryScene}>
+│        <main className="app-shell">
+│          <header className="top-bar">
+│            <p className="brand-mark"><span aria-hidden="true">◐</span> OBJECT STUDIO</p>
+
+────────────────────────────────────────
+**Reviewing code errors**
+
+It seems I've encountered a problem with a fuzzy patch, where I lost the return Error
+Boundary. The old string I was trying to match was just "}, []);\n\n return (". Somehow
+, the replacement didn't work as I expected. I created a new line with "}, [annotations
+Visible]); key...", but now I need to inspect those lines further to figure out where
+ things went wrong. I’ll take a closer look to troubleshoot!
+∴ Thought for 1s
+────────────────────────────────────────
+
+📖 Read App.tsx L136-190
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -147,7 +147,10 @@
+│      return () => {
+│        if (window.__SCENE_DEBUG__ === debug) delete window.__SCENE_DEBUG__;
+│      };
+│ -  }, [annotationsVisible]); key={attempt} onError={onSceneError} onRetry={retryScene}>
+│ +  }, [annotationsVisible]);
+│ +
+│ +  return (
+│ +    <ErrorBoundary key={attempt} onError={onSceneError} onRetry={retryScene}>
+│        <main className="app-shell">
+│          <header className="top-bar">
+│            <p className="brand-mark"><span aria-hidden="true">◐</span> OBJECT STUDIO</p>
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -168,6 +168,10 @@
+│                <Suspense fallback={null}>
+│                  <SceneViewer
+│                    resetVersion={resetVersion}
+│ +                  cameraPreset={cameraPreset}
+│ +                  fabricColor={fabricColor}
+│ +                  annotationsVisible={annotationsVisible}
+│ +                  onAnnotationSelect={setSelectedAnnotation}
+│                    onCameraChange={onCameraChange}
+│                    onModelChange={onModelChange}
+│                    onModelLoaded={onModelLoaded}
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -179,7 +179,14 @@
+│                </Suspense>
+│              </Canvas>
+│              {loading && <LoadingIndicator />}
+│ -            <ControlPanel onResetCamera={() => setResetVersion((value) => value + 1)} />
+│ +            {selectedAnnotation && <AnnotationDetail annotation={selectedAnnotation} onClose={() => setSelectedAnnotation(null)} />}
+│ +            <ControlPanel
+│ +              onResetCamera={resetCamera}
+│ +              onFabricColorChange={changeFabricColor}
+│ +              onCameraPreset={setCameraPreset}
+│ +              annotationsVisible={annotationsVisible}
+│ +              onToggleAnnotations={toggleAnnotations}
+│ +            />
+│            </section>
+│          </section>
+│        </main>
+
+────────────────────────────────────────
+**Evaluating CSS adjustments**
+
+I'm thinking about appending some CSS and possibly inserting elements after the control
+ panel. I need to make sure that the hotspots' HTML descendants are affected without
+ being globally irrelevant. I also want to clarify details around z-index to avoid
+ pointer issues, and I'm considering if the control panel’s height is too large for
+ responsive design. I should just use a patch on the existing CSS for the best results
+.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.css
+│ src/App.css
+│ @@ -121,14 +121,158 @@
+│    position: absolute;
+│    right: 22px;
+│    bottom: 22px;
+│ +  z-index: 3;
+│    display: grid;
+│ -  gap: 4px;
+│ +  gap: 12px;
+│ +  width: min(250px, calc(100% - 44px));
+│    padding: 15px;
+│    border: 1px solid rgb(255 255 255 / 0.8);
+│    border-radius: 12px;
+│    background: rgb(255 255 255 / 0.9);
+│    box-shadow: 0 12px 28px rgb(15 23 42 / 0.12);
+│    backdrop-filter: blur(10px);
+│ +}
+│ +
+│ +.control-section {
+│ +  display: grid;
+│ +  gap: 7px;
+│ +}
+│ +
+│ +.control-section-label {
+│ +  margin: 0;
+│ +  color: #64748b;
+│ +  font-size: 0.66rem;
+│ +  font-weight: 800;
+│ +  letter-spacing: 0.1em;
+│ +  text-transform: uppercase;
+│ +}
+│ +
+│ +.preset-row {
+│ +  display: grid;
+│ +  gap: 6px;
+│ +}
+│ +
+│ +.camera-row {
+│ +  grid-template-columns: repeat(3, 1fr);
+│ +}
+│ +
+│ +.color-preset,
+│ +.view-preset,
+│ +.annotation-toggle {
+│ +  border: 1px solid #dbe1e8;
+│ +  border-radius: 7px;
+│ +  cursor: pointer;
+│ +  color: #334155;
+│ +  background: #fff;
+│ +  font-size: 0.73rem;
+│ +  font-weight: 700;
+│ +  transition: border-color 160ms ease, background 160ms ease, transform 160ms ease;
+│ +}
+│ +
+│ +.color-preset {
+│ +  display: flex;
+│ +  align-items: center;
+│ +  gap: 7px;
+│ +  padding: 7px 8px;
+│ +  text-align: left;
+│ +}
+│ +
+│ +.color-swatch {
+│ +  width: 12px;
+│ +  height: 12px;
+│ +  flex: 0 0 auto;
+│ +  border: 1px solid rgb(15 23 42 / 0.18);
+│ +  border-radius: 50%;
+│ +}
+│ +
+│ +.view-preset,
+│ +.annotation-toggle {
+│ +  padding: 8px;
+│ +}
+│ +
+│ +.color-preset:hover,
+│ +.view-preset:hover,
+│ +.annotation-toggle:hover {
+│ +  border-color: #94a3b8;
+│ +  background: #f8fafc;
+│ … omitted 81 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+**Evaluating build processes**
+
+I need to focus on building tools that can lint and inspect for potential bugs. It
+’s crucial to reset the version and check the camera preset effects. To start off
+, I’ll make sure to run a lint check. It seems like these steps will help ensure that
+ everything is working perfectly before moving ahead. I'll stay organized and cautious
+, as I want to avoid missing anything important in the process.
+∴ Thought for 1s
+────────────────────────────────────────
+
+✗ $ npm run build + 3 commands  2.0s [exit 1]
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/components/sceneFeatures.ts
+│ src/components/sceneFeatures.ts
+│ @@ -0,0 +1,45 @@
+│ +import type { Object3D } from 'three';
+│ +import { Color, Mesh } from 'three';
+│ +
+│ +export type CameraPreset = 'front' | 'side' | 'top' | null;
+│ +
+│ +export interface Annotation {
+│ +  id: string;
+│ +  targetNode: string;
+│ +  label: string;
+│ +  description: string;
+│ +}
+│ +
+│ +export const ANNOTATIONS: Annotation[] = [
+│ +  {
+│ +    id: 'ann-seat',
+│ +    targetNode: 'chair_seat',
+│ +    label: 'Contoured Seat',
+│ +    description: 'A gently contoured cushion distributes pressure for comfortable, supported seating.',
+│ +  },
+│ +  {
+│ +    id: 'ann-backrest',
+│ +    targetNode: 'chair_backrest',
+│ +    label: 'Lumbar Backrest',
+│ +    description: 'The supportive backrest is shaped to encourage a natural seated posture.',
+│ +  },
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'chair_base',
+│ +    label: '5-Star Caster Base',
+│ +    description: 'A stable five-point base provides smooth mobility and dependable support.',
+│ +  },
+│ +];
+│ +
+│ +export function applyFabricColor(scene: Object3D | null, hex: string) {
+│ +  if (!scene) return;
+│ +
+│ +  for (const nodeName of ['chair_seat', 'chair_backrest']) {
+│ +    const node = scene.getObjectByName(nodeName);
+│ +    if (!(node instanceof Mesh)) continue;
+│ +    const materials = Array.isArray(node.material) ? node.material : [node.material];
+│ +    materials.forEach((material) => {
+│ +      if ('color' in material && material.color instanceof Color) material.color.set(hex);
+│ +    });
+│ +  }
+│ +}
+
+────────────────────────────────────────
+**Filtering top imports**
+
+I need to focus on patching SceneViewer by removing unnecessary definitions. It seems
+ like I'll have to be specific with the exact lines I want to work from. I'll have
+ to ensure that I'm only including what’s essential, so it doesn’t clutter the code
+. Okay, so I’ll go through the lines carefully, picking out the relevant imports and
+ making those adjustments accordingly. This will help streamline things!
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/components/SceneViewer.tsx  0.1s
+📖 Read SceneViewer.tsx
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -5,36 +5,8 @@
+│  import { Box3, Color, Mesh, Vector3 } from 'three';
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│  import { DEFAULT_CAMERA_POSITION, DEFAULT_CONTROLS_TARGET, MODEL_URL } from './sceneConfig';
+│ -
+│ -export type CameraPreset = 'front' | 'side' | 'top' | null;
+│ -
+│ -export interface Annotation {
+│ -  id: string;
+│ -  targetNode: string;
+│ -  label: string;
+│ -  description: string;
+│ -}
+│ -
+│ -export const ANNOTATIONS: Annotation[] = [
+│ -  {
+│ -    id: 'ann-seat',
+│ -    targetNode: 'chair_seat',
+│ -    label: 'Contoured Seat',
+│ -    description: 'A gently contoured cushion distributes pressure for comfortable, supported seating.',
+│ -  },
+│ -  {
+│ -    id: 'ann-backrest',
+│ -    targetNode: 'chair_backrest',
+│ -    label: 'Lumbar Backrest',
+│ -    description: 'The supportive backrest is shaped to encourage a natural seated posture.',
+│ -  },
+│ -  {
+│ -    id: 'ann-base',
+│ -    targetNode: 'chair_base',
+│ -    label: '5-Star Caster Base',
+│ -    description: 'A stable five-point base provides smooth mobility and dependable support.',
+│ -  },
+│ -];
+│ +import { ANNOTATIONS, applyFabricColor } from './sceneFeatures';
+│ +import type { Annotation, CameraPreset } from './sceneFeatures';
+│
+│  const CAMERA_PRESETS: Record<Exclude<CameraPreset, null>, { position: [number, number, number]; target: [number, number, number] }> = {
+│    front: { position: [0, -2.8, 1.1], target: [0, 0, 0.52] },
+📖 Read SceneViewer.tsx
+
+────────────────────────────────────────
+**Considering code functionality**
+
+I want to implement a delete function, which seems essential. I'm also thinking about
+ whether color is used in shadows—looks like it is, but could be lower. I need to
+ ensure the color and mesh clone are imported correctly for everything to work smoothly
+. It feels like a few adjustments might be necessary to make sure everything integrates
+ well! Let's dig into that implementation step by step to get it right.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -23,19 +23,6 @@
+│    onCameraChange: (camera: Camera | null, controls: OrbitControlsImpl | null) => void;
+│    onModelChange: (scene: Object3D | null) => void;
+│    onModelLoaded: () => void;
+│ -}
+│ -
+│ -export function applyFabricColor(scene: Object3D | null, hex: string) {
+│ -  if (!scene) return;
+│ -
+│ -  for (const nodeName of ['chair_seat', 'chair_backrest']) {
+│ -    const node = scene.getObjectByName(nodeName);
+│ -    if (!(node instanceof Mesh)) continue;
+│ -    const materials = Array.isArray(node.material) ? node.material : [node.material];
+│ -    materials.forEach((material) => {
+│ -      if ('color' in material && material.color instanceof Color) material.color.set(hex);
+│ -    });
+│ -  }
+│  }
+│
+│  function cloneMaterials(scene: Object3D): Object3D {
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -6,8 +6,9 @@
+│  import './App.css';
+│  import ControlPanel from './components/ControlPanel';
+│  import ErrorBoundary from './components/ErrorBoundary';
+│ -import SceneViewer, { ANNOTATIONS, applyFabricColor } from './components/SceneViewer';
+│ -import type { Annotation, CameraPreset } from './components/SceneViewer';
+│ +import SceneViewer from './components/SceneViewer';
+│ +import { ANNOTATIONS, applyFabricColor } from './components/sceneFeatures';
+│ +import type { Annotation, CameraPreset } from './components/sceneFeatures';
+│  import { DEFAULT_CAMERA_POSITION, DEFAULT_CONTROLS_TARGET, MODEL_URL } from './components/sceneConfig';
+│  import type { SceneDebugHandle } from './types/debug';
+│  import { useGLTF } from '@react-three/drei';
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S2_office_chair/rep_01/workspace/src/components/ControlPanel.tsx  0.1s
+│ src/components/ControlPanel.tsx
+│ @@ -1,4 +1,4 @@
+│ -import type { CameraPreset } from './SceneViewer';
+│ +import type { CameraPreset } from './sceneFeatures';
+│
+│  interface ControlPanelProps {
+│    onResetCamera: () => void;
+
+────────────────────────────────────────
+**Figuring out testing behavior**
+
+I need to test the behavior, and I’m considering running a development environment
+ and then using the browser. The browser tool has some overhead, but actual interaction
+ is definitely preferable. I’ll need to build it first, so the initial step should
+ be to lint the build. It seems there are a few layers to get through before I can
+ see everything in action, which can be a bit overwhelming!
+∴ Thought for 1s
+────────────────────────────────────────
+
+💻 $ npm run build + 3 commands  2.2s
+💻 $ npm run dev -- --host 127.0.0.1 --port 4173
+🌐 Browser Loading the chair viewer for interaction checks  3.7s
+
+────────────────────────────────────────
+**Evaluating potential errors**
+
+I'm wondering why there might be a false load for fetching an asset. It could be a
+ viewport issue on the page, or maybe something's up with how the DOM is being handled
+. I think I might need to wait a bit and inspect the DOM to figure this out. It feels
+ like there’s something a bit off, and I want to ensure everything's working properly
+ before moving forward!
+∴ Thought for 1s
+────────────────────────────────────────
+
+🌐 Browser Checking model loading and debug state  8.3s
+
+────────────────────────────────────────
+**Evaluating browser issues**
+
+I'm trying to figure out if the problem with "glb" is related to the browser environment
+, like WebGL, or perhaps an issue with the asset network. It seems likely that the
+ existing V0 baseline is loading, but should I check the console for any errors? Maybe
+ a browser helper like js fetch could help, so I should evaluate the fetch asset status
+ and its performance to pinpoint the issue.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🌐 Browser Inspecting model asset availability in the running app
+
+────────────────────────────────────────
+**Debugging mesh interactions**
+
+I'm considering that the default color for the mesh is Charcoal, which makes sense
+. I need to debug the colors since they’re not currently loading. I wonder if the
+ `chair_seat` mesh is part of a group requirement – it seems like it should be. I
+’ll compile it and test it with a static app since WebGL isn’t loaded. The interactions
+ should be clickable, and I need to verify the nodes are present when toggling.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🌐 Browser Verifying DOM controls and annotation debug transitions  0.1s
+🌐 Browser Reading settled annotation and camera state after control clicks  1.2s
+
+────────────────────────────────────────
+**Debugging Canvas Issues**
+
+I’m figuring out that the browser might not support WebGL, which could affect the
+ virtual test environment. I need to check the git diff for any unexpected lines,
+ especially in the dist. It sounds like there are active annotations to debug, and
+ maybe I should make sure the state semantics are set properly. There’s a thought
+ about using userEvent with await. I’ll consider running a final build after modifications
+ to check everything again.
+
+**Testing Build and Linting**
+
+I’m thinking about the need to ensure that the build is exact. It might be a good
+ idea to run a test lint to catch any issues. Also, I should consider that shutting
+ down the development server shouldn't affect the codebase. It feels important to
+ keep everything in check to avoid any surprises later on. I’ll have to follow up
+ on that to make sure everything is functioning correctly.
+∴ Thought for 2s
+────────────────────────────────────────
+
+🔎 Searching tools · process manage stop
+📖 Reading tool details · 1 tool
+⚙️ Proc kill proc_c89b83a
+
+────────────────────────────────────────
+☤ Hermes
+Implemented the interactive evolution.
+
+- Added fabric color switcher with Charcoal, Crimson, and Sage presets; only chair_seat and chair_backrest materials are modified.
+- Added 3D annotation hotspots, toggle control, detail cards, and updated getActiveAnnotations().
+- Added Front, Side, and Top camera presets while retaining reset-camera behavior and existing debug APIs/test IDs.
+- Added focused styling for new controls, hotspots, and annotation details.
+
+Verified:
+- npm run build passes with zero TypeScript/Vite errors.
+- npm run lint passes.
+- git diff --check passes.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-dfca03b8301b7339760966e526d9b93e650e4f66903cdf8173c2afaaf8938d40
+
+Session:        local-dfca03b8301b7339760966e526d9b93e650e4f66903cdf8173c2afaaf8938d40
+Duration:       2m 36s
+Messages:       79 (1 user, 77 tool calls)

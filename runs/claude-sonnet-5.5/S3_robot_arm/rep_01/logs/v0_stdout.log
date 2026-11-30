@@ -1,0 +1,238 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Architecture & Testability Contract
+
+## 1. Technology Stack
+- **Frontend:** React + TypeScript + Vite
+- **3D Rendering:** Three.js + React Three Fiber (`@react-three/fiber`) + Drei (`@react-three/drei`)
+- **Asset Format:** glTF 2.0 Binary (`.glb`) served from `public/assets/`
+
+## 2. Architectural Guidelines
+- Separate 3D scene logic (`src/components/SceneViewer.tsx`), UI controls (`src/components/ControlPanel.tsx`), and error handling (`src/components/ErrorBoundary.tsx`) cleanly.
+- Clone loaded GLB scenes and materials per mesh before mutating colors so changes to one mesh never leak to unrelated meshes.
+- Render the loading indicator (`data-testid="loading-indicator"`) as a standard React DOM overlay outside `<Canvas>` rather than unmounting Drei `<Html>` inside `<Suspense>`.
+- When resetting or snapping the camera with `OrbitControls` (`enableDamping`), clear residual damping velocity before setting the final camera position and target.
+
+## 3. Mandatory Debug Contract (`window.__SCENE_DEBUG__`)
+You MUST maintain `window.__SCENE_DEBUG__` (matching `src/types/debug.ts`) at all times once the application mounts:
+- `getCameraPosition(): ` — current world `` of the active Three.js camera.
+- `getControlsTarget(): ` — current `` target of `OrbitControls`.
+- `getLoadedNodeNames(): string[]` — array of all named objects/meshes inside the loaded GLB scene.
+- `getNodeMaterialColor(nodeName: string): string | null` — lowercase hex string (e.g., `"#2b2d42"`) of the node's primary material color, or `null` if not found.
+- `getActiveAnnotations(): Array<{ id: string; targetNode: string; visible: boolean }>` — current annotation states (`[]` in V0).
+- `isModelLoaded(): boolean` — `true` once the GLB is mounted, `false` while loading or on error.
+- `getLastError(): string | null` — error message string if loading failed, otherwise `null`.
+
+# V0 Specification — Interactive 3D Articulated Robot Arm Viewer (S3)
+
+## Objective
+Build the initial version (V0) of an interactive 3D web viewer for an **Articulated Robot Arm** using the provided reference asset at `public/assets/robot_arm_ref.glb`.
+
+## Functional Requirements
+1. **3D Scene & Lighting:**
+   - Load and render `public/assets/robot_arm_ref.glb` centered cleanly in the viewport.
+   - Configure balanced studio lighting (hemisphere/ambient + directional key light with shadows + fill light) on a neutral background (`#F3F4F6`).
+2. **Camera Controls:**
+   - Enable smooth Orbit, Zoom (with sensible min/max distance limits), and Pan via `OrbitControls`.
+   - Add a visible Reset Camera button (`data-testid="reset-camera-btn"`) that restores the camera and controls target to the default framing.
+3. **Object Information Panel:**
+   - Display an information panel (`data-testid="info-panel"`) showing the object title, category, and brief description.
+4. **Loading & Error Handling:**
+   - Display a loading indicator (`data-testid="loading-indicator"`) while the GLB asset is loading.
+   - Implement an Error Boundary fallback (`data-testid="error-fallback"`) with a Retry button (`data-testid="retry-btn"`) that clears the failed asset cache and retries loading.
+5. **Responsive Layout:**
+   - Ensure the canvas and UI controls remain visible and usable with zero horizontal overflow on both desktop (`1280x720`) and mobile (`390x844`) viewports.
+
+## Verification
+- Run `npm run build` and ensure it succeeds with exit code 0 and zero TypeScript errors.
+💻 $ git ls-files | grep -v node_modules + 4 commands  0.1s
+✗ $ cat src/App.tsx src/main.tsx src/index.css tsconfig.app.json + 3 commands [BLOCKED: Command flagged as dangerous (script...]
+💻 $ cat src/App.tsx src/main.tsx src/index.css tsconfig.app.json + 2 commands
+
+────────────────────────────────────────
+I'm noting the arm is small, about 0.6 units tall, and that its materials are shared across meshes, so
+ each mesh will need its own clone. I'm also checking whether the meshes are named
+ and whether the loaded-node names will pick up the mesh names that GLTFLoader ass
+igns. That looks fine. For the structure, I'm planning an App that tracks loaded, error,
+ and retry state, with the model component inside the Canvas and an ErrorBoundary for
+ failures.
+
+I'm working out where the error boundary goes: it should wrap the Canvas in SceneViewer, since
+ errors thrown by useGLTF inside the Canvas can reach the outer tree, and I'll ke
+ep the loading overlay alongside it. For retries, I'm planning to clear the cached URL, reset the bo
+undary, and remount using a key, with the debug state kept in a plain TypeScript module so
+ the lint rule stays happy.
+
+I'm settling the loading behavior: SceneViewer will track a status of loading, ready, or error,
+ with the model reporting back once it mounts, and the boundary's onError handling fail
+ures. For the model itself, I'm cloning the scene and its materials per mesh, enabling shadows, and cent
+ering it so the bottom sits at y=0, then framing the camera around the roughly 0.6-un
+it height.
+
+I'm setting the group's position so the model's center sits at the origin, with the floor at the b
+ottom of its bounding box and the camera targeting zero. For the reset, I'm turning off damping and
+ setting the camera and target by hand, then calling update so the orbit's internal velocity cl
+ears.
+
+I'm setting up the reset by hand: it'll call the saved controls state, then reset the camera and target. The
+ remaining question is where the reset trigger lives, and I'm leaning toward a num
+eric reset signal passed into the Canvas, with a camera rig inside reacting to it.
+
+
+I'm wiring up the debug store so that the Canvas's camera and controls get registered through
+ useThree, with the controls made default, and the store gets installed in a Scene
+Viewer effect and cleaned up on unmount. For the model's color, I'm looking up the node by name, ta
+king the first mesh's material if it's a group, and reading the hex value as a lowercase "#rr
+ggbb" string.
+
+I'm switching the layout to a full-viewport flex setup, overriding the fixed-width #root from
+ index.css and rewriting that file minimally. On desktop the canvas fills the screen
+ with the info panel overlaid top-left, and on mobile it stacks into a column with the panel cap
+ped in height.
+
+∴ Thought for 15s
+────────────────────────────────────────
+
+💻 $ mkdir -p src/components + 103 commands  3.1s
+
+────────────────────────────────────────
+I'm going to clear up the lint issue first by moving the snap logic into a helper function outside the component
+, since passing the values into a function is acceptable to the compiler. I also want to conf
+irm there's no race where the camera or controls effect fires before controls are set;
+ useThree updates reactively, so that should be fine. The initial lookAt target at first
+ layout also looks correct.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ python3 - <<'E' import re p='src/components/SceneViewer.tsx' s=open(p).read() s=s.replace(""" // Disable damping while snapping so residual velocity is discarded. const damping = controls.enableDamping controls.enableDamping = false camera.position.set(...DEFAULT_CAMERA) controls.target.set(...DEFAULT_TARGET) controls.update() controls.enableDamping = damping """," snapCamera(camera, controls)\n") s=s.replace("function CameraRig(","""// Disable damping while snapping so residual damping velocity is discarded. function snapCamera(camera: Camera, controls: OrbitControlsImpl) { const damping = controls.enableDamping controls.enableDamping = false camera.position.set(...DEFAULT_CAMERA) controls.target.set(...DEFAULT_TARGET) controls.update() controls.enableDamping = damping } function CameraRig(""") s=s.replace("import type { Material } from 'three'","import type { Camera, Material } from 'three'") open(p,'w').write(s) p='src/components/ErrorBoundary.tsx' s=open(p).read() s=s.replace("componentDidCatch(error: Error, _info: ErrorInfo)","componentDidCatch(error: Error)").replace("import type { ErrorInfo, ReactNode }","import type { ReactNode }") open(p,'w').write(s) E npm run lint + 1 command [BLOCKED: Command flagged as dangerous (script...]
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -74,13 +74,7 @@
+│
+│    useLayoutEffect(() => {
+│      if (!controls) return
+│ -    // Disable damping while snapping so residual velocity is discarded.
+│ -    const damping = controls.enableDamping
+│ -    controls.enableDamping = false
+│ -    camera.position.set(...DEFAULT_CAMERA)
+│ -    controls.target.set(...DEFAULT_TARGET)
+│ -    controls.update()
+│ -    controls.enableDamping = damping
+│ +    snapCamera(camera, controls)
+│    }, [camera, controls, resetSignal])
+│
+│    return null
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -57,6 +57,16 @@
+│        <ContactShadows position={[0, floorY - 0.001, 0]} opacity={0.4} scale={3} blur={2.5} far={1} />
+│      </>
+│    )
+│ +}
+│ +
+│ +// Disable damping while snapping so residual damping velocity is discarded.
+│ +function snapCamera(camera: Camera, controls: OrbitControlsImpl) {
+│ +  const damping = controls.enableDamping
+│ +  controls.enableDamping = false
+│ +  camera.position.set(...DEFAULT_CAMERA)
+│ +  controls.target.set(...DEFAULT_TARGET)
+│ +  controls.update()
+│ +  controls.enableDamping = damping
+│  }
+│
+│  function CameraRig({ resetSignal }: { resetSignal: number }) {
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -2,7 +2,7 @@
+│  import { Canvas, useThree } from '@react-three/fiber'
+│  import { ContactShadows, OrbitControls, useGLTF } from '@react-three/drei'
+│  import { Box3, Mesh, Vector3 } from 'three'
+│ -import type { Material } from 'three'
+│ +import type { Camera, Material } from 'three'
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
+│  import ErrorBoundary from './ErrorBoundary'
+│  import { createDebugHandle, debugStore } from '../debugStore'
+🔧 Patch src/components/ErrorBoundary.tsx  0.2s
+│ src/components/ErrorBoundary.tsx
+│ @@ -18,7 +18,7 @@
+│      return { error }
+│    }
+│
+│ -  componentDidCatch(error: Error, _info: ErrorInfo) {
+│ +  componentDidCatch(error: Error) {
+│      this.props.onError?.(error.message || String(error))
+│    }
+│
+🔧 Patch src/components/ErrorBoundary.tsx  0.1s
+│ src/components/ErrorBoundary.tsx
+│ @@ -1,5 +1,5 @@
+│  import { Component } from 'react'
+│ -import type { ErrorInfo, ReactNode } from 'react'
+│ +import type { ReactNode } from 'react'
+│
+│  interface Props {
+│    children: ReactNode
+
+────────────────────────────────────────
+I'm checking whether three-stdlib counts as a real dependency, since drei pulls it in and the types just
+ resolve through hoisting. Importing it directly would rely on a transitive dep, so I'd rather p
+ull the OrbitControls type from @types/three instead. The build passed earlier an
+yway, so this is just about keeping the import clean.
+
+∴ Thought for 1s
+────────────────────────────────────────
+
+✗ $ sed -i '' "s#import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'#import type { OrbitControls as OrbitControlsImpl } from 'three/examples/jsm/controls/OrbitControls.js'#" src/components/SceneViewer.tsx npm run lint + 2 commands [This foreground command appears to start a lo...]
+💻 $ npm run lint + 1 command  1.9s
+💻 $ npx vite preview --port 4173
+💻 $ sed -i '' 's/^export const OBJECT_INFO/const OBJECT_INFO/' src/components/ControlPanel.tsx + 1 command  0.6s
+🌐 Browser Checking the viewer in browser  4.8s
+🌐 Browser Screenshot check  1.3s
+
+────────────────────────────────────────
+The model looks to be rendering, but it's a little small in frame. I'll pull the camera
+ in a bit, to about [0.65, 0.45, 0.85], since a model about 0.6 tall should fill the view at that
+ distance. The mobile panel is also too tall, so I'll cap its max-height at 34dvh and r
+ebuild.
+
+∴ Thought for 0s
+────────────────────────────────────────
+🔧 Routed deferred tool 'process_manage' through 'tool_call'
+
+💻 $ sed -i '' 's/\[0.9, 0.6, 1.2\]/[0.6, 0.4, 0.8]/' src/components/SceneViewer.tsx + 3 commands  1.8s
+⚙️ Proc kill proc_c2edd62  0.2s
+
+────────────────────────────────────────
+☤ Hermes
+The V0 viewer is built. npm run build and npm run lint both pass with no errors. I checked it in a browser against the preview build, but only at one viewport of about 756px wide. I did not test 1280x720 or 390x844. I also did not test Reset Camera, Retry or the error fallback.
+
+At that size:- The robot arm renders and the loading overlay clears.
+- There is no horizontal overflow.- window.__SCENE_DEBUG__ returned the 11 node names and the expected camera position and controls target.
+- The node colors it returned were #2a2d34 for robot_base and #e85d04 for robot_arm_upper.
+
+I lowered the default camera distance after that screenshot because the arm looked small, and I did not re-check it visually.
+
+What's in place:
+- Scene: src/components/SceneViewer.tsx loads the GLB, centers it and clones the scene and materials per mesh. Lighting is hemisphere plus ambient, a shadow-casting key light and a fill light, on #F3F4F6. OrbitControls has damping, pan, and distance limits of 0.4 to 4.
+- Camera reset: the Reset Camera button turns damping off while it snaps the camera and target, then turns it back on, so no leftover motion carries over.
+- Loading and errors: the loading indicator is a plain DOM overlay outside <Canvas>. src/components/ErrorBoundary.tsx shows the fallback with a Retry button, which clears the GLB cache and remounts the canvas.- Panel and layout: src/components/ControlPanel.tsx has the info panel (title, category, description) and the Reset Camera button. The side panel sits to the right of the canvas on desktop and below it at 768px or narrower. The page uses 100dvh, and I replaced the starter index.css and App.css.
+- Debug contract: src/debugStore.ts backs window.__SCENE_DEBUG__ with all seven methods. getActiveAnnotations() returns []. I also changed the page title in index.html to "Robot Arm Viewer".
+
+Nothing is committed.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-5c28636b83d586c1de99519a0d6ac30b4c0c7adefce5613e402d177007e24422
+
+Session:        local-5c28636b83d586c1de99519a0d6ac30b4c0c7adefce5613e402d177007e24422
+Duration:       1m 35s
+Messages:       31 (1 user, 29 tool calls)

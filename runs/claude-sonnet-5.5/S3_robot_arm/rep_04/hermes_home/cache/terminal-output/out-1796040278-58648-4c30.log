@@ -1,0 +1,598 @@
+import { useCallback, useEffect, useState } from 'react';
+import clearModelCache from './lib/clearModel';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { SceneViewer, type CameraRequest } from './components/SceneViewer';
+import { ControlPanel } from './components/ControlPanel';
+import {
+  createDebugHandle,
+  setDebugAnnotationsVisible,
+  setDebugError,
+  setDebugScene,
+} from './lib/sceneDebug';
+import type { CameraPresetName } from './lib/annotations';
+import './App.css';
+
+export default function App() {
+  const [resetSignal, setResetSignal] = useState(0);
+  const [attempt, setAttempt] = useState(0);
+  const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [cameraRequest, setCameraRequest] = useState<CameraRequest | null>(null);
+  const [paintColor, setPaintColor] = useState<string | null>(null);
+  const [annotationsVisible, setAnnotationsVisible] = useState(false);
+  const [activeAnnotation, setActiveAnnotation] = useState<string | null>(null);
+
+  useEffect(() => {
+    window.__SCENE_DEBUG__ = createDebugHandle();
+    return () => {
+      setDebugAnnotationsVisible(false);
+      delete window.__SCENE_DEBUG__;
+    };
+  }, []);
+
+  const handleLoaded = useCallback(() => setStatus('ready'), []);
+
+  const handleError = useCallback((message: string) => {
+    setDebugScene(null);
+    setDebugError(message);
+    setStatus('error');
+  }, []);
+
+  const handleRetry = useCallback(() => {
+    clearModelCache();
+    setDebugError(null);
+    setStatus('loading');
+    setAttempt((a) => a + 1);
+  }, []);
+
+  const handleToggleAnnotations = useCallback(() => {
+    const next = !annotationsVisible;
+    setDebugAnnotationsVisible(next);
+    setAnnotationsVisible(next);
+    if (!next) setActiveAnnotation(null);
+  }, [annotationsVisible]);
+
+  const handleCameraPreset = useCallback((name: CameraPresetName) => {
+    setCameraRequest((r) => ({ name, n: (r?.n ?? 0) + 1 }));
+  }, []);
+
+  return (
+    <div className="app">
+      <main className="viewport">
+        <ErrorBoundary onError={handleError} onRetry={handleRetry}>
+          <SceneViewer
+            key={attempt}
+            resetSignal={resetSignal}
+            onLoaded={handleLoaded}
+            cameraRequest={cameraRequest}
+            paintColor={paintColor}
+            annotationsVisible={annotationsVisible}
+            activeAnnotation={activeAnnotation}
+            onSelectAnnotation={setActiveAnnotation}
+          />
+        </ErrorBoundary>
+        {status === 'loading' && (
+          <div className="loading-overlay" data-testid="loading-indicator" role="status">
+            <div className="spinner" />
+            <span>Loading model…</span>
+          </div>
+        )}
+      </main>
+      <ControlPanel
+        onResetCamera={() => setResetSignal((n) => n + 1)}
+        paintColor={paintColor}
+        onSelectColor={setPaintColor}
+        annotationsVisible={annotationsVisible}
+        onToggleAnnotations={handleToggleAnnotations}
+        activeAnnotation={activeAnnotation}
+        onCloseAnnotation={() => setActiveAnnotation(null)}
+        onCameraPreset={handleCameraPreset}
+      />
+    </div>
+  );
+}
+import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Canvas, useThree } from '@react-three/fiber';
+import { Html, OrbitControls, useGLTF } from '@react-three/drei';
+import * as THREE from 'three';
+import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+import {
+  MODEL_URL,
+  setDebugCamera,
+  setDebugControls,
+  setDebugScene,
+} from '../lib/sceneDebug';
+import {
+  ANNOTATIONS,
+  CAMERA_PRESETS,
+  PAINTABLE_NODES,
+  type CameraPresetName,
+} from '../lib/annotations';
+
+const BACKGROUND = '#F3F4F6';
+
+interface Framing {
+  position: THREE.Vector3;
+  target: THREE.Vector3;
+  radius: number;
+  dist: number;
+}
+
+export interface CameraRequest {
+  name: CameraPresetName;
+  n: number;
+}
+
+interface ModelProps {
+  onFramed: (f: Framing) => void;
+  paintColor: string | null;
+  annotationsVisible: boolean;
+  activeAnnotation: string | null;
+  onSelectAnnotation: (id: string) => void;
+}
+
+function Model({
+  onFramed,
+  paintColor,
+  annotationsVisible,
+  activeAnnotation,
+  onSelectAnnotation,
+}: ModelProps) {
+  const gltf = useGLTF(MODEL_URL);
+  const camera = useThree((s) => s.camera) as THREE.PerspectiveCamera;
+  const size = useThree((s) => s.size);
+
+  // Clone the scene and each mesh's material so color edits never leak.
+  const { root, center, radius } = useMemo(() => {
+    const clone = gltf.scene.clone(true);
+    clone.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (mesh.isMesh) {
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.material = Array.isArray(mesh.material)
+          ? mesh.material.map((m) => m.clone())
+          : mesh.material.clone();
+      }
+    });
+    // Sit on the ground plane, centered on X/Z.
+    const box = new THREE.Box3().setFromObject(clone);
+    const c = box.getCenter(new THREE.Vector3());
+    clone.position.set(-c.x, -box.min.y, -c.z);
+    clone.updateMatrixWorld(true);
+    const fitted = new THREE.Box3().setFromObject(clone);
+    const sphere = fitted.getBoundingSphere(new THREE.Sphere());
+    return { root: clone, center: sphere.center, radius: sphere.radius };
+  }, [gltf.scene]);
+
+  useEffect(() => {
+    setDebugScene(root);
+    return () => setDebugScene(null);
+  }, [root]);
+
+  // Apply the selected finish to the paintable parts only.
+  useLayoutEffect(() => {
+    if (!paintColor) return;
+    for (const name of PAINTABLE_NODES) {
+      root.getObjectByName(name)?.traverse((o) => {
+        const mesh = o as THREE.Mesh;
+        if (!mesh.isMesh) return;
+        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+        for (const m of mats) (m as THREE.MeshStandardMaterial).color?.set(paintColor);
+      });
+    }
+  }, [root, paintColor]);
+
+  // World-space center of each annotated node.
+  const hotspots = useMemo(() => {
+    root.updateMatrixWorld(true);
+    return ANNOTATIONS.flatMap((a) => {
+      const node = root.getObjectByName(a.targetNode);
+      if (!node) return [];
+      const box = new THREE.Box3().setFromObject(node);
+      if (box.isEmpty()) return [];
+      return [{ def: a, position: box.getCenter(new THREE.Vector3()) }];
+    });
+  }, [root]);
+
+  useLayoutEffect(() => {
+    const vFov = THREE.MathUtils.degToRad(camera.fov);
+    const aspect = size.width / Math.max(size.height, 1);
+    const hFov = 2 * Math.atan(Math.tan(vFov / 2) * aspect);
+    const fov = Math.min(vFov, hFov);
+    const dist = (radius / Math.sin(fov / 2)) * 1.15;
+    const dir = new THREE.Vector3(0.75, 0.55, 1).normalize();
+    onFramed({
+      position: center.clone().addScaledVector(dir, dist),
+      target: center.clone(),
+      radius,
+      dist,
+    });
+  }, [camera, size.width, size.height, center, radius, onFramed]);
+
+  return (
+    <>
+      <primitive object={root} />
+      {annotationsVisible &&
+        hotspots.map(({ def, position }) => (
+          <Html key={def.id} position={position} center zIndexRange={[20, 0]}>
+            <button
+              type="button"
+              className={`hotspot${activeAnnotation === def.id ? ' active' : ''}`}
+              data-testid={`hotspot-${def.id}`}
+              aria-label={def.label}
+              title={def.label}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectAnnotation(def.id);
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              <span className="hotspot-dot" />
+              <span className="hotspot-label">{def.label}</span>
+            </button>
+          </Html>
+        ))}
+    </>
+  );
+}
+
+function Rig({
+  framing,
+  controlsRef,
+  resetSignal,
+  cameraRequest,
+}: {
+  framing: Framing | null;
+  controlsRef: React.RefObject<OrbitControlsImpl | null>;
+  resetSignal: number;
+  cameraRequest: CameraRequest | null;
+}) {
+  const camera = useThree((s) => s.camera);
+  const appliedRef = useRef<{ framing: Framing | null; signal: number }>({
+    framing: null,
+    signal: 0,
+  });
+
+  useEffect(() => {
+    setDebugCamera(camera);
+    return () => setDebugCamera(null);
+  }, [camera]);
+
+  useLayoutEffect(() => {
+    const controls = controlsRef.current;
+    if (!framing || !controls) return;
+    const last = appliedRef.current;
+    // Apply on first framing and on explicit reset; not on mere resizes.
+    if (last.framing && last.signal === resetSignal) return;
+    appliedRef.current = { framing, signal: resetSignal };
+
+    // Clear residual damping velocity before snapping.
+    const damping = controls.enableDamping;
+    controls.enableDamping = false;
+    controls.update();
+    camera.position.copy(framing.position);
+    controls.target.copy(framing.target);
+    camera.lookAt(framing.target);
+    controls.update();
+    controls.enableDamping = damping;
+  }, [framing, resetSignal, camera, controlsRef]);
+
+  // Camera view presets (front / side / top).
+  const lastRequestRef = useRef(0);
+  useLayoutEffect(() => {
+    const controls = controlsRef.current;
+    if (!cameraRequest || !framing || !controls) return;
+    if (cameraRequest.n === lastRequestRef.current) return;
+    lastRequestRef.current = cameraRequest.n;
+    const preset = CAMERA_PRESETS.find((p) => p.key === cameraRequest.name);
+    if (!preset) return;
+    const dir = new THREE.Vector3(...preset.dir).normalize();
+    const damping = controls.enableDamping;
+    controls.enableDamping = false;
+    controls.update();
+    camera.position.copy(framing.target).addScaledVector(dir, framing.dist);
+    controls.target.copy(framing.target);
+    camera.lookAt(framing.target);
+    controls.update();
+    controls.enableDamping = damping;
+  }, [cameraRequest, framing, camera, controlsRef]);
+
+  return null;
+}
+
+interface Props {
+  resetSignal: number;
+  onLoaded: () => void;
+  cameraRequest: CameraRequest | null;
+  paintColor: string | null;
+  annotationsVisible: boolean;
+  activeAnnotation: string | null;
+  onSelectAnnotation: (id: string) => void;
+}
+
+export function SceneViewer({
+  resetSignal,
+  onLoaded,
+  cameraRequest,
+  paintColor,
+  annotationsVisible,
+  activeAnnotation,
+  onSelectAnnotation,
+}: Props) {
+  const controlsRef = useRef<OrbitControlsImpl | null>(null);
+  const framingRef = useRef<Framing | null>(null);
+  const [framing, setFraming] = useFramingState(framingRef);
+
+  const handleControls = useCallback((c: OrbitControlsImpl | null) => {
+    controlsRef.current = c;
+    setDebugControls(c);
+  }, []);
+
+  useEffect(() => {
+    if (framing) onLoaded();
+  }, [framing, onLoaded]);
+
+  const radius = framing?.radius ?? 0.5;
+
+  return (
+    <Canvas
+      shadows
+      dpr={[1, 2]}
+      camera={{ position: [1, 0.8, 1.2], fov: 45, near: 0.01, far: 100 }}
+      gl={{ antialias: true }}
+    >
+      <color attach="background" args={[BACKGROUND]} />
+      <hemisphereLight args={['#ffffff', '#c9ccd3', 0.9]} />
+      <ambientLight intensity={0.25} />
+      <directionalLight
+        position={[2, 3.5, 2.5]}
+        intensity={2.2}
+        castShadow
+        shadow-mapSize={[2048, 2048]}
+        shadow-camera-left={-1.5}
+        shadow-camera-right={1.5}
+        shadow-camera-top={1.5}
+        shadow-camera-bottom={-1.5}
+        shadow-camera-near={0.1}
+        shadow-camera-far={10}
+        shadow-bias={-0.0005}
+      />
+      <directionalLight position={[-2.5, 1.5, -1.5]} intensity={0.8} />
+      <Suspense fallback={null}>
+        <Model
+          onFramed={setFraming}
+          paintColor={paintColor}
+          annotationsVisible={annotationsVisible}
+          activeAnnotation={activeAnnotation}
+          onSelectAnnotation={onSelectAnnotation}
+        />
+        <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.0005, 0]} receiveShadow>
+          <planeGeometry args={[10, 10]} />
+          <shadowMaterial opacity={0.18} />
+        </mesh>
+      </Suspense>
+      <OrbitControls
+        ref={handleControls}
+        makeDefault
+        enableDamping
+        dampingFactor={0.08}
+        enablePan
+        enableZoom
+        minDistance={radius * 1.2}
+        maxDistance={radius * 8}
+        maxPolarAngle={Math.PI * 0.499}
+      />
+      <Rig
+        framing={framing}
+        controlsRef={controlsRef}
+        resetSignal={resetSignal}
+        cameraRequest={cameraRequest}
+      />
+    </Canvas>
+  );
+}
+
+function useFramingState(ref: React.RefObject<Framing | null>) {
+  const [framing, set] = useState<Framing | null>(null);
+  const setFraming = useCallback(
+    (f: Framing) => {
+      ref.current = f;
+      set(f);
+    },
+    [ref],
+  );
+  return [framing, setFraming] as const;
+}
+export interface AnnotationDef {
+  id: string;
+  targetNode: string;
+  label: string;
+  description: string;
+}
+
+export const ANNOTATIONS: AnnotationDef[] = [
+  {
+    id: 'ann-base',
+    targetNode: 'robot_base',
+    label: 'Pedestal Base',
+    description:
+      'The fixed pedestal anchors the robot to the floor and carries the full load of the arm. It houses the main drive electronics and the slewing bearing that lets the turret rotate.',
+  },
+  {
+    id: 'ann-elbow',
+    targetNode: 'robot_joint_elbow',
+    label: 'Elbow Actuator',
+    description:
+      'The elbow actuator joins the lower and upper arm segments. It folds and extends the forearm to control reach and working height of the end effector.',
+  },
+  {
+    id: 'ann-wrist',
+    targetNode: 'robot_wrist',
+    label: 'Wrist & Gripper Mount',
+    description:
+      'The wrist orients the tool and provides the mounting flange for the two-finger gripper, allowing fine positioning and rotation when picking and placing parts.',
+  },
+];
+
+export interface ColorPreset {
+  key: 'orange' | 'charcoal' | 'sage';
+  label: string;
+  hex: string;
+}
+
+export const COLOR_PRESETS: ColorPreset[] = [
+  { key: 'orange', label: 'Industrial Orange', hex: '#e85d04' },
+  { key: 'charcoal', label: 'Stealth Charcoal', hex: '#2b2d42' },
+  { key: 'sage', label: 'Olive Green', hex: '#4f772d' },
+];
+
+/** Only these nodes are recolored by the finish presets. */
+export const PAINTABLE_NODES = ['robot_turret', 'robot_arm_lower', 'robot_arm_upper'];
+
+export type CameraPresetName = 'front' | 'side' | 'top';
+
+export const CAMERA_PRESETS: {
+  key: CameraPresetName;
+  label: string;
+  dir: [number, number, number];
+}[] = [
+  { key: 'front', label: 'Front', dir: [0, 0.2, 1] },
+  { key: 'side', label: 'Side', dir: [1, 0.2, 0] },
+  { key: 'top', label: 'Top', dir: [0, 1, 0.001] },
+];
+import { useGLTF } from '@react-three/drei';
+import { MODEL_URL } from './sceneDebug';
+
+/** Drop the (possibly failed) cached GLB so the next mount refetches it. */
+export default function clearModelCache() {
+  useGLTF.clear(MODEL_URL);
+}
+import * as THREE from 'three';
+import type { SceneDebugHandle } from '../types/debug';
+import { ANNOTATIONS } from './annotations';
+
+export const MODEL_URL = '/assets/robot_arm_ref.glb';
+
+export const OBJECT_INFO = {
+  title: 'Articulated Robot Arm',
+  category: 'Industrial Robotics',
+  description:
+    'A multi-joint robotic manipulator with a rotating turret, shoulder and elbow joints, a wrist and a two-finger gripper. Orbit, zoom and pan to inspect each segment.',
+};
+
+type Vec3 = [number, number, number];
+
+interface DebugState {
+  camera: THREE.Camera | null;
+  controls: { target: THREE.Vector3 } | null;
+  scene: THREE.Object3D | null;
+  loaded: boolean;
+  error: string | null;
+  annotationsVisible: boolean;
+}
+
+const state: DebugState = {
+  camera: null,
+  controls: null,
+  scene: null,
+  loaded: false,
+  error: null,
+  annotationsVisible: false,
+};
+
+const DEFAULT_POSITION: Vec3 = [1, 0.8, 1.2];
+const DEFAULT_TARGET: Vec3 = [0, 0.3, 0];
+
+export function setDebugCamera(camera: THREE.Camera | null) {
+  state.camera = camera;
+}
+export function setDebugControls(controls: { target: THREE.Vector3 } | null) {
+  state.controls = controls;
+}
+export function setDebugScene(scene: THREE.Object3D | null) {
+  state.scene = scene;
+  state.loaded = scene !== null;
+  if (scene) state.error = null;
+}
+export function setDebugAnnotationsVisible(visible: boolean) {
+  state.annotationsVisible = visible;
+}
+export function setDebugError(message: string | null) {
+  state.error = message;
+  if (message) state.loaded = false;
+}
+
+function findNode(name: string): THREE.Object3D | null {
+  return state.scene?.getObjectByName(name) ?? null;
+}
+
+function primaryMaterial(node: THREE.Object3D): THREE.Material | null {
+  const collect = (o: THREE.Object3D): THREE.Material | null => {
+    const mesh = o as THREE.Mesh;
+    if (mesh.isMesh && mesh.material) {
+      return Array.isArray(mesh.material) ? (mesh.material[0] ?? null) : mesh.material;
+    }
+    for (const child of o.children) {
+      const m = collect(child);
+      if (m) return m;
+    }
+    return null;
+  };
+  return collect(node);
+}
+
+export function createDebugHandle(): SceneDebugHandle {
+  return {
+    getCameraPosition: () => {
+      const p = state.camera?.position;
+      return p ? [p.x, p.y, p.z] : [...DEFAULT_POSITION];
+    },
+    getControlsTarget: () => {
+      const t = state.controls?.target;
+      return t ? [t.x, t.y, t.z] : [...DEFAULT_TARGET];
+    },
+    getLoadedNodeNames: () => {
+      const names: string[] = [];
+      state.scene?.traverse((o) => {
+        if (o.name) names.push(o.name);
+      });
+      return names;
+    },
+    getNodeMaterialColor: (nodeName) => {
+      const node = findNode(nodeName);
+      if (!node) return null;
+      const mat = primaryMaterial(node) as THREE.MeshStandardMaterial | null;
+      if (!mat || !mat.color) return null;
+      return `#${mat.color.getHexString()}`.toLowerCase();
+    },
+    getActiveAnnotations: () =>
+      ANNOTATIONS.map((a) => ({
+        id: a.id,
+        targetNode: a.targetNode,
+        visible: state.annotationsVisible && findNode(a.targetNode) !== null,
+      })),
+    isModelLoaded: () => state.loaded,
+    getLastError: () => state.error,
+  };
+}
+export interface SceneDebugHandle {
+  getCameraPosition: () => [number, number, number];
+  getControlsTarget: () => [number, number, number];
+  getLoadedNodeNames: () => string[];
+  getNodeMaterialColor: (nodeName: string) => string | null; // hex string e.g. "#2b2d42"
+  getActiveAnnotations: () => Array<{ id: string; targetNode: string; visible: boolean }>;
+  isModelLoaded: () => boolean;
+  getLastError: () => string | null;
+}
+
+declare global {
+  interface Window {
+    __SCENE_DEBUG__?: SceneDebugHandle;
+  }
+}./dist/assets/index-mUX0gkwF.js:4282:`);this.workerSourceURL=URL.createObjectURL(new Blob([i]))}),this.decoderPending}_getWorker(e,t){return this._initDecoder().then(()=>{if(this.workerPool.length<this.workerLimit){let e=new Worker(this.workerSourceURL);e._callbacks={},e._taskCosts={},e._taskLoad=0,e.postMessage({type:`init`,decoderConfig:this.decoderConfig}),e.onmessage=function(t){let n=t.data;switch(n.type){case`decode`:e._callbacks[n.id].resolve(n);break;case`error`:e._callbacks[n.id].reject(n);break;default:console.error(`THREE.DRACOLoader: Unexpected message, "`+n.type+`"`)}},this.workerPool.push(e)}else this.workerPool.sort(function(e,t){return e._taskLoad>t._taskLoad?-1:1});let n=this.workerPool[this.workerPool.length-1];return n._taskCosts[e]=t,n._taskLoad+=t,n})}_releaseTask(e,t){e._taskLoad-=e._taskCosts[t],delete e._callbacks[t],delete e._taskCosts[t]}debug(){console.log(`Task load: `,this.workerPool.map(e=>e._taskLoad))}dispose(){for(let e=0;e<this.workerPool.length;++e)this.workerPool[e].terminate();return this.workerPool.length=0,this}};function ax(){let e,t;onmessage=function(r){let i=r.data;switch(i.type){case`init`:e=i.decoderConfig,t=new Promise(function(t){e.onModuleLoaded=function(e){t({draco:e})},DracoDecoderModule(e)});break;case`decode`:let r=i.buffer,a=i.taskConfig;t.then(e=>{let t=e.draco,o=new t.Decoder,s=new t.DecoderBuffer;s.Init(new Int8Array(r),r.byteLength);try{let e=n(t,o,s,a),r=e.attributes.map(e=>e.array.buffer);e.index&&r.push(e.index.array.buffer),self.postMessage({type:`decode`,id:i.id,geometry:e},r)}catch(e){console.error(e),self.postMessage({type:`error`,id:i.id,error:e.message})}finally{t.destroy(s),t.destroy(o)}})}};function n(e,t,n,a){let o=a.attributeIDs,s=a.attributeTypes,c,l,u=t.GetEncodedGeometryType(n);if(u===e.TRIANGULAR_MESH)c=new e.Mesh,l=t.DecodeBufferToMesh(n,c);else if(u===e.POINT_CLOUD)c=new e.PointCloud,l=t.DecodeBufferToPointCloud(n,c);else throw Error(`THREE.DRACOLoader: Unexpected geometry type.`);if(!l.ok()||c.ptr===0)throw Error(`THREE.DRACOLoader: Decoding failed: `+l.error_msg());let d={index:null,attributes:[]};for(let n in o){let r=self[s[n]],l,u;if(a.useUniqueIDs)u=o[n],l=t.GetAttributeByUniqueId(c,u);else{if(u=t.GetAttributeId(c,e[o[n]]),u===-1)continue;l=t.GetAttribute(c,u)}d.attributes.push(i(e,t,c,n,r,l))}return u===e.TRIANGULAR_MESH&&(d.index=r(e,t,c)),e.destroy(c),d}function r(e,t,n){let r=n.num_faces()*3,i=r*4,a=e._malloc(i);t.GetTrianglesUInt32Array(n,i,a);let o=new Uint32Array(e.HEAPF32.buffer,a,r).slice();return e._free(a),{array:o,itemSize:1}}function i(e,t,n,r,i,o){let s=o.num_components(),c=n.num_points()*s,l=c*i.BYTES_PER_ELEMENT,u=a(e,i),d=e._malloc(l);t.GetAttributeDataArrayForAllPoints(n,o,u,l,d);let f=new i(e.HEAPF32.buffer,d,c).slice();return e._free(d),{name:r,array:f,itemSize:s}}function a(e,t){switch(t){case Float32Array:return e.DT_FLOAT32;case Int8Array:return e.DT_INT8;case Int16Array:return e.DT_INT16;case Int32Array:return e.DT_INT32;case Uint8Array:return e.DT_UINT8;case Uint16Array:return e.DT_UINT16;case Uint32Array:return e.DT_UINT32}}}var ox,sx=()=>{if(ox)return ox;let e=new Uint8Array([0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,3,2,0,0,5,3,1,0,1,12,1,0,10,22,2,12,0,65,0,65,0,65,0,252,10,0,0,11,7,0,65,0,253,15,26,11]),t=new Uint8Array([32,0,65,253,3,1,2,34,4,106,6,5,11,8,7,20,13,33,12,16,128,9,116,64,19,113,127,15,10,21,22,14,255,66,24,54,136,107,18,23,192,26,114,118,132,17,77,101,130,144,27,87,131,44,45,74,156,154,70,167]);if(typeof WebAssembly!=`object`)return{supported:!1};let n=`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`;WebAssembly.validate(e)&&(n=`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`);let r,i=WebAssembly.instantiate(a(n),{}).then(e=>{r=e.instance,r.exports.__wasm_call_ctors()});function a(e){let n=new Uint8Array(e.length);for(let t=0;t<e.length;++t){let r=e.charCodeAt(t);n[t]=r>96?r-71:r>64?r-65:r>47?r+4:r>46?63:62}let r=0;for(let i=0;i<e.length;++i)n[r++]=n[i]<60?t[n[i]]:(n[i]-60)*64+n[++i];return n.buffer.slice(0,r)}function o(e,t,n,i,a,o){let s=r.exports.sbrk,c=n+3&-4,l=s(c*i),u=s(a.length),d=new Uint8Array(r.exports.memory.buffer);d.set(a,u);let f=e(l,n,i,u,a.length);if(f===0&&o&&o(l,c,i),t.set(d.subarray(l,l+n*i)),s(l-s(0)),f!==0)throw Error(`Malformed buffer data: ${f}`)}let s={0:``,1:`meshopt_decodeFilterOct`,2:`meshopt_decodeFilterQuat`,3:`meshopt_decodeFilterExp`,NONE:``,OCTAHEDRAL:`meshopt_decodeFilterOct`,QUATERNION:`meshopt_decodeFilterQuat`,EXPONENTIAL:`meshopt_decodeFilterExp`},c={0:`meshopt_decodeVertexBuffer`,1:`meshopt_decodeIndexBuffer`,2:`meshopt_decodeIndexSequence`,ATTRIBUTES:`meshopt_decodeVertexBuffer`,TRIANGLES:`meshopt_decodeIndexBuffer`,INDICES:`meshopt_decodeIndexSequence`};return ox={ready:i,supported:!0,decodeVertexBuffer(e,t,n,i,a){o(r.exports.meshopt_decodeVertexBuffer,e,t,n,i,r.exports[s[a]])},decodeIndexBuffer(e,t,n,i){o(r.exports.meshopt_decodeIndexBuffer,e,t,n,i)},decodeIndexSequence(e,t,n,i){o(r.exports.meshopt_decodeIndexSequence,e,t,n,i)},decodeGltfBuffer(e,t,n,i,a,l){o(r.exports[c[a]],e,t,n,i,r.exports[s[l]])}},ox},cx=null,lx=`https://www.gstatic.com/draco/versioned/decoders/1.5.5/`;function ux(e=!0,t=!0,n){return r=>{n&&n(r),e&&(cx||=new ix,cx.setDecoderPath(typeof e==`string`?e:lx),r.setDRACOLoader(cx)),t&&r.setMeshoptDecoder(typeof sx==`function`?sx():sx)}}var dx=(e,t,n,r)=>Q_(ib,e,ux(t,n,r));dx.preload=(e,t,n,r)=>Q_.preload(ib,e,ux(t,n,r)),dx.clear=e=>Q_.clear(ib,e),dx.setDecoderPath=e=>{lx=e};var fx=v.forwardRef(({makeDefault:e,camera:t,regress:n,domElement:r,enableDamping:i=!0,keyEvents:a=!1,onChange:o,onStart:s,onEnd:c,...l},u)=>{let d=q_(e=>e.invalidate),f=q_(e=>e.camera),p=q_(e=>e.gl),m=q_(e=>e.events),h=q_(e=>e.setEvents),g=q_(e=>e.set),_=q_(e=>e.get),y=q_(e=>e.performance),x=t||f,S=r||m.connected||p.domElement,C=v.useMemo(()=>new Qy(x),[x]);return J_(()=>{C.enabled&&C.update()},-1),v.useEffect(()=>(a&&C.connect(a===!0?S:a),C.connect(S),()=>void C.dispose()),[a,S,n,C,d]),v.useEffect(()=>{let e=e=>{d(),n&&y.regress(),o&&o(e)},t=e=>{s&&s(e)},r=e=>{c&&c(e)};return C.addEventListener(`change`,e),C.addEventListener(`start`,t),C.addEventListener(`end`,r),()=>{C.removeEventListener(`start`,t),C.removeEventListener(`end`,r),C.removeEventListener(`change`,e)}},[o,s,c,C,d,h]),v.useEffect(()=>{if(e){let e=_().controls;return g({controls:C}),()=>g({controls:e})}},[e,C]),v.createElement(`primitive`,b({ref:u,object:C,enableDamping:i},l))}),px=[{id:`ann-base`,targetNode:`robot_base`,label:`Pedestal Base`,description:`The fixed pedestal anchors the robot to the floor and carries the full load of the arm. It houses the main drive electronics and the slewing bearing that lets the turret rotate.`},{id:`ann-elbow`,targetNode:`robot_joint_elbow`,label:`Elbow Actuator`,description:`The elbow actuator joins the lower and upper arm segments. It folds and extends the forearm to control reach and working height of the end effector.`},{id:`ann-wrist`,targetNode:`robot_wrist`,label:`Wrist & Gripper Mount`,description:`The wrist orients the tool and provides the mounting flange for the two-finger gripper, allowing fine positioning and rotation when picking and placing parts.`}],mx=[{key:`orange`,label:`Industrial Orange`,hex:`#e85d04`},{key:`charcoal`,label:`Stealth Charcoal`,hex:`#2b2d42`},{key:`sage`,label:`Olive Green`,hex:`#4f772d`}],hx=[`robot_turret`,`robot_arm_lower`,`robot_arm_upper`],gx=[{key:`front`,label:`Front`,dir:[0,.2,1]},{key:`side`,label:`Side`,dir:[1,.2,0]},{key:`top`,label:`Top`,dir:[0,1,.001]}],_x=`/assets/robot_arm_ref.glb`,vx={title:`Articulated Robot Arm`,category:`Industrial Robotics`,description:`A multi-joint robotic manipulator with a rotating turret, shoulder and elbow joints, a wrist and a two-finger gripper. Orbit, zoom and pan to inspect each segment.`},yx={camera:null,controls:null,scene:null,loaded:!1,error:null,annotationsVisible:!1},bx=[1,.8,1.2],xx=[0,.3,0];function Sx(e){yx.camera=e}function Cx(e){yx.controls=e}function wx(e){yx.scene=e,yx.loaded=e!==null,e&&(yx.error=null)}function Tx(e){yx.annotationsVisible=e}function Ex(e){yx.error=e,e&&(yx.loaded=!1)}function Dx(e){return yx.scene?.getObjectByName(e)??null}function Ox(e){let t=e=>{let n=e;if(n.isMesh&&n.material)return Array.isArray(n.material)?n.material[0]??null:n.material;for(let n of e.children){let e=t(n);if(e)return e}return null};return t(e)}function kx(){return{getCameraPosition:()=>{let e=yx.camera?.position;return e?[e.x,e.y,e.z]:[...bx]},getControlsTarget:()=>{let e=yx.controls?.target;return e?[e.x,e.y,e.z]:[...xx]},getLoadedNodeNames:()=>{let e=[];return yx.scene?.traverse(t=>{t.name&&e.push(t.name)}),e},getNodeMaterialColor:e=>{let t=Dx(e);if(!t)return null;let n=Ox(t);return!n||!n.color?null:`#${n.color.getHexString()}`.toLowerCase()},getActiveAnnotations:()=>px.map(e=>({id:e.id,targetNode:e.targetNode,visible:yx.annotationsVisible&&Dx(e.targetNode)!==null})),isModelLoaded:()=>yx.loaded,getLastError:()=>yx.error}}function Ax(){dx.clear(_x)}var jx=class extends v.Component{state={error:null};static getDerivedStateFromError(e){return{error:e instanceof Error?e:Error(String(e))}}componentDidCatch(e){this.props.onError?.(e.message||String(e))}handleRetry=()=>{this.props.onRetry?.(),this.setState({error:null})};render(){return this.state.error?(0,$.jsxs)(`div`,{className:`error-fallback`,"data-testid":`error-fallback`,role:`alert`,children:[(0,$.jsx)(`h2`,{children:`Failed to load the 3D model`}),(0,$.jsx)(`p`,{children:this.state.error.message}),(0,$.jsx)(`button`,{type:`button`,"data-testid":`retry-btn`,onClick:this.handleRetry,children:`Retry`})]}):this.props.children}},Mx=`#F3F4F6`;function Nx({onFramed:e,paintColor:t,annotationsVisible:n,activeAnnotation:r,onSelectAnnotation:i}){let a=dx(_x),o=q_(e=>e.camera),s=q_(e=>e.size),{root:c,center:l,radius:u}=(0,v.useMemo)(()=>{let e=a.scene.clone(!0);e.traverse(e=>{let t=e;t.isMesh&&(t.castShadow=!0,t.receiveShadow=!0,t.material=Array.isArray(t.material)?t.material.map(e=>e.clone()):t.material.clone())});let t=new ui().setFromObject(e),n=t.getCenter(new U);e.position.set(-n.x,-t.min.y,-n.z),e.updateMatrixWorld(!0);let r=new ui().setFromObject(e).getBoundingSphere(new Gi);return{root:e,center:r.center,radius:r.radius}},[a.scene]);(0,v.useEffect)(()=>(wx(c),()=>wx(null)),[c]),(0,v.useLayoutEffect)(()=>{if(t)for(let e of hx)c.getObjectByName(e)?.traverse(e=>{let n=e;if(!n.isMesh)return;let r=Array.isArray(n.material)?n.material:[n.material];for(let e of r)e.color?.set(t)})},[c,t]);let d=(0,v.useMemo)(()=>(c.updateMatrixWorld(!0),px.flatMap(e=>{let t=c.getObjectByName(e.targetNode);if(!t)return[];let n=new ui().setFromObject(t);return n.isEmpty()?[]:[{def:e,position:n.getCenter(new U)}]})),[c]);return(0,v.useLayoutEffect)(()=>{let t=Rn.degToRad(o.fov),n=s.width/Math.max(s.height,1),r=2*Math.atan(Math.tan(t/2)*n),i=u/Math.sin(Math.min(t,r)/2)*1.15,a=new U(.75,.55,1).normalize();e({position:l.clone().addScaledVector(a,i),target:l.clone(),radius:u,dist:i})},[o,s.width,s.height,l,u,e]),(0,$.jsxs)($.Fragment,{children:[(0,$.jsx)(`primitive`,{object:c}),n&&d.map(({def:e,position:t})=>(0,$.jsx)(Ry,{position:t,center:!0,zIndexRange:[20,0],children:(0,$.jsxs)(`button`,{type:`button`,className:`hotspot${r===e.id?` active`:``}`,"data-testid":`hotspot-${e.id}`,"aria-label":e.label,title:e.label,onClick:t=>{t.stopPropagation(),i(e.id)},onPointerDown:e=>e.stopPropagation(),children:[(0,$.jsx)(`span`,{className:`hotspot-dot`}),(0,$.jsx)(`span`,{className:`hotspot-label`,children:e.label})]})},e.id))]})}function Px({framing:e,controlsRef:t,resetSignal:n,cameraRequest:r}){let i=q_(e=>e.camera),a=(0,v.useRef)({framing:null,signal:0});(0,v.useEffect)(()=>(Sx(i),()=>Sx(null)),[i]),(0,v.useLayoutEffect)(()=>{let r=t.current;if(!e||!r)return;let o=a.current;if(o.framing&&o.signal===n)return;a.current={framing:e,signal:n};let s=r.enableDamping;r.enableDamping=!1,r.update(),i.position.copy(e.position),r.target.copy(e.target),i.lookAt(e.target),r.update(),r.enableDamping=s},[e,n,i,t]);let o=(0,v.useRef)(0);return(0,v.useLayoutEffect)(()=>{let n=t.current;if(!r||!e||!n||r.n===o.current)return;o.current=r.n;let a=gx.find(e=>e.key===r.name);if(!a)return;let s=new U(...a.dir).normalize(),c=n.enableDamping;n.enableDamping=!1,n.update(),i.position.copy(e.target).addScaledVector(s,e.dist),n.target.copy(e.target),i.lookAt(e.target),n.update(),n.enableDamping=c},[r,e,i,t]),null}function Fx({resetSignal:e,onLoaded:t,cameraRequest:n,paintColor:r,annotationsVisible:i,activeAnnotation:a,onSelectAnnotation:o}){let s=(0,v.useRef)(null),[c,l]=Ix((0,v.useRef)(null)),u=(0,v.useCallback)(e=>{s.current=e,Cx(e)},[]);(0,v.useEffect)(()=>{c&&t()},[c,t]);let d=c?.radius??.5;return(0,$.jsxs)(Cy,{shadows:!0,dpr:[1,2],camera:{position:[1,.8,1.2],fov:45,near:.01,far:100},gl:{antialias:!0},children:[(0,$.jsx)(`color`,{attach:`background`,args:[Mx]}),(0,$.jsx)(`hemisphereLight`,{args:[`#ffffff`,`#c9ccd3`,.9]}),(0,$.jsx)(`ambientLight`,{intensity:.25}),(0,$.jsx)(`directionalLight`,{position:[2,3.5,2.5],intensity:2.2,castShadow:!0,"shadow-mapSize":[2048,2048],"shadow-camera-left":-1.5,"shadow-camera-right":1.5,"shadow-camera-top":1.5,"shadow-camera-bottom":-1.5,"shadow-camera-near":.1,"shadow-camera-far":10,"shadow-bias":-5e-4}),(0,$.jsx)(`directionalLight`,{position:[-2.5,1.5,-1.5],intensity:.8}),(0,$.jsxs)(v.Suspense,{fallback:null,children:[(0,$.jsx)(Nx,{onFramed:l,paintColor:r,annotationsVisible:i,activeAnnotation:a,onSelectAnnotation:o}),(0,$.jsxs)(`mesh`,{rotation:[-Math.PI/2,0,0],position:[0,5e-4,0],receiveShadow:!0,children:[(0,$.jsx)(`planeGeometry`,{args:[10,10]}),(0,$.jsx)(`shadowMaterial`,{opacity:.18})]})]}),(0,$.jsx)(fx,{ref:u,makeDefault:!0,enableDamping:!0,dampingFactor:.08,enablePan:!0,enableZoom:!0,minDistance:d*1.2,maxDistance:d*8,maxPolarAngle:Math.PI*.499}),(0,$.jsx)(Px,{framing:c,controlsRef:s,resetSignal:e,cameraRequest:n})]})}function Ix(e){let[t,n]=(0,v.useState)(null);return[t,(0,v.useCallback)(t=>{e.current=t,n(t)},[e])]}function Lx({onResetCamera:e,paintColor:t,onSelectColor:n,annotationsVisible:r,onToggleAnnotations:i,activeAnnotation:a,onCloseAnnotation:o,onCameraPreset:s}){let c=px.find(e=>e.id===a)??null;return(0,$.jsxs)($.Fragment,{children:[(0,$.jsxs)(`aside`,{className:`info-panel`,"data-testid":`info-panel`,children:[(0,$.jsx)(`h1`,{children:vx.title}),(0,$.jsx)(`span`,{className:`category`,children:vx.category}),(0,$.jsx)(`p`,{children:vx.description})]}),(0,$.jsxs)(`div`,{className:`side-panel`,children:[(0,$.jsx)(`button`,{type:`button`,className:`reset-btn`,"data-testid":`reset-camera-btn`,onClick:e,children:`Reset Camera`}),(0,$.jsxs)(`section`,{className:`tool-section`,"aria-label":`Camera views`,children:[(0,$.jsx)(`h2`,{children:`Camera View`}),(0,$.jsx)(`div`,{className:`btn-row`,children:gx.map(e=>(0,$.jsx)(`button`,{type:`button`,className:`tool-btn`,"data-testid":`cam-preset-${e.key}`,onClick:()=>s(e.key),children:e.label},e.key))})]}),(0,$.jsxs)(`section`,{className:`tool-section`,"data-testid":`color-switcher`,"aria-label":`Finish`,children:[(0,$.jsx)(`h2`,{children:`Arm Finish`}),(0,$.jsx)(`div`,{className:`btn-row`,children:mx.map(e=>(0,$.jsxs)(`button`,{type:`button`,className:`tool-btn swatch-btn${t===e.hex?` selected`:``}`,"data-testid":`color-preset-${e.key}`,"aria-pressed":t===e.hex,title:e.label,onClick:()=>n(e.hex),children:[(0,$.jsx)(`span`,{className:`swatch`,style:{background:e.hex}}),e.label]},e.key))})]}),(0,$.jsx)(`section`,{className:`tool-section`,"aria-label":`Annotations`,children:(0,$.jsx)(`button`,{type:`button`,className:`tool-btn${r?` selected`:``}`,"data-testid":`toggle-annotations-btn`,"aria-pressed":r,onClick:i,children:r?`Hide Annotations`:`Show Annotations`})}),c&&r&&(0,$.jsxs)(`section`,{className:`detail-card`,"data-testid":`annotation-detail`,role:`dialog`,children:[(0,$.jsx)(`button`,{type:`button`,className:`detail-close`,"aria-label":`Close details`,onClick:o,children:`×`}),(0,$.jsx)(`h2`,{children:c.label}),(0,$.jsx)(`p`,{children:c.description})]})]})]})}function Rx(){let[e,t]=(0,v.useState)(0),[n,r]=(0,v.useState)(0),[i,a]=(0,v.useState)(`loading`),[o,s]=(0,v.useState)(null),[c,l]=(0,v.useState)(null),[u,d]=(0,v.useState)(!1),[f,p]=(0,v.useState)(null);(0,v.useEffect)(()=>(window.__SCENE_DEBUG__=kx(),()=>{Tx(!1),delete window.__SCENE_DEBUG__}),[]);let m=(0,v.useCallback)(()=>a(`ready`),[]),h=(0,v.useCallback)(e=>{wx(null),Ex(e),a(`error`)},[]),g=(0,v.useCallback)(()=>{Ax(),Ex(null),a(`loading`),r(e=>e+1)},[]),_=(0,v.useCallback)(()=>{let e=!u;Tx(e),d(e),e||p(null)},[u]),y=(0,v.useCallback)(e=>{s(t=>({name:e,n:(t?.n??0)+1}))},[]);return(0,$.jsxs)(`div`,{className:`app`,children:[(0,$.jsxs)(`main`,{className:`viewport`,children:[(0,$.jsx)(jx,{onError:h,onRetry:g,children:(0,$.jsx)(Fx,{resetSignal:e,onLoaded:m,cameraRequest:o,paintColor:c,annotationsVisible:u,activeAnnotation:f,onSelectAnnotation:p},n)}),i===`loading`&&(0,$.jsxs)(`div`,{className:`loading-overlay`,"data-testid":`loading-indicator`,role:`status`,children:[(0,$.jsx)(`div`,{className:`spinner`}),(0,$.jsx)(`span`,{children:`Loading model…`})]})]}),(0,$.jsx)(Lx,{onResetCamera:()=>t(e=>e+1),paintColor:c,onSelectColor:l,annotationsVisible:u,onToggleAnnotations:_,activeAnnotation:f,onCloseAnnotation:()=>p(null),onCameraPreset:y})]})}(0,y.createRoot)(document.getElementById(`root`)).render((0,$.jsx)(v.StrictMode,{children:(0,$.jsx)(Rx,{})}));
+./src/lib/annotations.ts:45:export const PAINTABLE_NODES = ['robot_turret', 'robot_arm_lower', 'robot_arm_upper'];
+./src/lib/sceneDebug.ts:5:export const MODEL_URL = '/assets/robot_arm_ref.glb';
+
+__HERMES_PIPE_5879e5854e2b__0 0__HERMES_PIPE_5879e5854e2b__
+
+__HERMES_CWD_5879e5854e2b__/Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_04/workspace__HERMES_CWD_5879e5854e2b__

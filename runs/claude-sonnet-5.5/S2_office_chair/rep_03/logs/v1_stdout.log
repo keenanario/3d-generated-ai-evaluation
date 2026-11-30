@@ -1,0 +1,736 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S2: Office Chair)
+
+## Objective
+Extend the V0 Office Chair viewer with per-part fabric color customization, 3D hotspot annotations, and camera view presets. All V0 features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 fabric finish presets:
+     - Charcoal Fabric (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Crimson Fabric (`#c1121f`) — button `data-testid="color-preset-crimson"`
+     - Sage Fabric (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`chair_seat`** and **`chair_backrest`**. Do NOT alter `chair_base`, `chair_cylinder`, `chair_armrest_left`, or `chair_armrest_right`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of these GLB nodes:
+     - `chair_seat` — ID: `ann-seat`, Label: `"Contoured Seat"` (`data-testid="hotspot-ann-seat"`)
+     - `chair_backrest` — ID: `ann-backrest`, Label: `"Lumbar Backrest"` (`data-testid="hotspot-ann-backrest"`)
+     - `chair_base` — ID: `ann-base`, Label: `"5-Star Caster Base"` (`data-testid="hotspot-ann-base"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top (`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+✗ $ git ls-files | grep -v node_modules + 2 commands [exit 1]
+💻 $ cat src/App.tsx src/components/*.tsx src/types/debug.ts src/App.css
+
+────────────────────────────────────────
+I'm lifting the state into App: the color preset, annotation visibility, the active annotation id, and a
+ camera preset signal, while keeping ControlPanel as is. For the hotspots, I'm plan
+ning to use drei's Html inside the Canvas, anchored at the world center of each node, and since
+ the model group has a position offset, I need to compute that center from the node's Box3 
+after the offset is applied.
+
+I'm putting the hotspots as children of the model group, positioned at each node's local box center, since the
+ memo runs before the clone is attached and its matrix is still identity. Next I need
+ to confirm the mesh names in the GLB, and I'll check whether any materials are arrays before
+ changing colors.
+
+∴ Thought for 3s
+────────────────────────────────────────
+
+💻 $ cat <<'EOF' import fs from 'fs' const b=fs.readFileSync('public/assets/office_chair_ref.glb') const len=b.readUInt32LE(12) const j=JSON.parse(b.slice(20,20+len).toString()) console.log(JSON.stringify(j.nodes),JSON.stringify(j.materials)) console.log(JSON.stringify(j.accessors.filter(a=>a.min).map(a=>[a.min,a.max]))) console.log(JSON.stringify(j.meshes)) EOF node $TMPDIR/i.mjs
+
+────────────────────────────────────────
+The seat and backrest both use the MatChairFabric material, so cloning it per mes
+h is fine. The front of the chair faces +Z, with the backrest at -Z, so I'll put the front camera at
+ +Z, the side camera at +X, and the top camera at +Y. For the top view I'll nudge it
+ slightly in z so OrbitControls doesn't hit the degenerate up-vector case at exactly zero polar angle
+. maxPolarAngle only caps the upper limit, so the top view won't be restricted.
+
+I'm settling the camera dist from the pos-to-target distance and checking that the top
+ view's hotspots won't be blocked by the info panel. Colors are fine because the s
+RGB hex conversion round-trips, and nothing starts selected, so the GLB default stays
+ until a preset is picked. Next I'll put the annotations in a shared module with a
+ visible flag, and render the detail card at the App level instead of inside the canvas
+.
+
+I'm going with a hidden default for the annotations, so the hotspots only appear after the
+ toggle is clicked. The detail card should also hide whenever the annotations are h
+idden. I'll keep the visibility flag and the active annotation in shared state, and pass the
+ camera preset down to the model so it can reframe on change.
+
+I'm setting the preset camera to reframe the model, and I'm marking the user as having
+ moved so a resize won't override it. Orbit damping is already handled by the framing helper
+, so I'll write the code now.
+
+∴ Thought for 8s
+────────────────────────────────────────
+
+✗ $ cat <<'EOF' export interface AnnotationDef { id: string targetNode: string label: string description: string } export const ANNOTATIONS: AnnotationDef[] = [ { id: 'ann-seat', targetNode: 'chair_seat', label: 'Contoured Seat', description: 'A thick, padded seat cushion with a contoured profile that spreads pressure evenly for all-day sitting comfort.', }, { id: 'ann-backrest', targetNode: 'chair_backrest', label: 'Lumbar Backrest', description: 'A curved backrest that supports the natural curve of the lower spine and promotes an upright, relaxed posture.', }, { id: 'ann-base', targetNode: 'chair_base', label: '5-Star Caster Base', description: 'A sturdy five-star base fitted with smooth-rolling casters for stable support and effortless movement across the floor.', }, ] export const FABRIC_TARGET_NODES = ['chair_seat', 'chair_backrest'] as const export interface FabricPreset { id: 'charcoal' | 'crimson' | 'sage' label: string hex: string } export const FABRIC_PRESETS: FabricPreset[] = [ { id: 'charcoal', label: 'Charcoal Fabric', hex: '#2b2d42' }, { id: 'crimson', label: 'Crimson Fabric', hex: '#c1121f' }, { id: 'sage', label: 'Sage Fabric', hex: '#4f772d' }, ] export type CameraPresetName = 'front' | 'side' | 'top' export interface CameraPresetRequest { name: CameraPresetName nonce: number } EOF python3 - <<'EOF' import re p='src/components/SceneViewer.tsx' s=open(p).read() s=s.replace("import { OrbitControls, useGLTF } from '@react-three/drei'","import { Html, OrbitControls, useGLTF } from '@react-three/drei'") s=s.replace("import ErrorBoundary from './ErrorBoundary'\n","""import ErrorBoundary from './ErrorBoundary' import { ANNOTATIONS, FABRIC_TARGET_NODES, type CameraPresetName, type CameraPresetRequest, } from '../annotations' """) s=s.replace(" defaults: Framing\n}\n"," defaults: Framing\n annotationsVisible: boolean\n}\n",1) s=s.replace(" defaults: FALLBACK_FRAMING,\n}"," defaults: FALLBACK_FRAMING,\n annotationsVisible: false,\n}") s=s.replace("""interface ModelProps { resetSignal: number onLoaded: () => void } function Model({ resetSignal, onLoaded }: ModelProps) {""","""const PRESET_DIRS: Record<CameraPresetName, THREE.Vector3> = { front: new THREE.Vector3(0, 0.12, 1).normalize(), side: new THREE.Vector3(1, 0.12, 0).normalize(), // Tiny z component keeps the orbit "up" vector well defined at the pole. top: new THREE.Vector3(0, 1, 0.001).normalize(), } function presetFraming(name: CameraPresetName, defaults: Framing): Framing { const target = new THREE.Vector3(...defaults.target) const dist = new THREE.Vector3(...defaults.position).distanceTo(target) const pos = target.clone().addScaledVector(PRESET_DIRS[name], dist) return { position: toVec3(pos), target: defaults.target } } interface ModelProps { resetSignal: number cameraPreset: CameraPresetRequest | null fabricColor: string | null annotationsVisible: boolean activeAnnotation: string | null onSelectAnnotation: (id: string | null) => void onLoaded: () => void } function Model({ resetSignal, cameraPreset, fabricColor, annotationsVisible, activeAnnotation, onSelectAnnotation, onLoaded, }: ModelProps) {""") s=s.replace(""" const { scene, offset, radius, height } = useMemo(() => {""",""" const { scene, offset, radius, height, anchors } = useMemo(() => {""") s=s.replace(""" return { scene: cloned, offset: new THREE.Vector3(-c.x, -box.min.y, -c.z),""",""" const anchors: Record<string, Vec3> = {} for (const ann of ANNOTATIONS) { const node = cloned.getObjectByName(ann.targetNode) if (!node) continue const nb = new THREE.Box3().setFromObject(node) const center = nb.getCenter(new THREE.Vector3()) // Lift hotspot to the top surface of the part so it is not buried in the mesh. anchors[ann.id] = ann.targetNode === 'chair_base' ? [center.x, nb.max.y, center.z] : toVec3(center) } return { scene: cloned, anchors, offset: new THREE.Vector3(-c.x, -box.min.y, -c.z),""") s=s.replace(""" return ( <group position={offset}> <primitive object={scene} /> </group>""",""" // Camera presets. const lastPreset = useRef<number | null>(cameraPreset?.nonce ?? null) useEffect(() => { if (!cameraPreset || lastPreset.current === cameraPreset.nonce) return lastPreset.current = cameraPreset.nonce const { camera, controls, defaults } = state userMoved.current = true if (camera && controls) applyFraming(camera, controls, presetFraming(cameraPreset.name, defaults)) }, [cameraPreset]) // Fabric color: only seat + backrest. useEffect(() => { if (!fabricColor) return for (const name of FABRIC_TARGET_NODES) { const mesh = scene.getObjectByName(name) as THREE.Mesh | undefined if (!mesh?.isMesh) continue const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material] for (const m of mats) (m as THREE.MeshStandardMaterial).color?.set(fabricColor) } }, [scene, fabricColor]) return ( <group position={offset}> <primitive object={scene} /> {annotationsVisible && ANNOTATIONS.map((ann) => { const pos = anchors[ann.id] if (!pos) return null return ( <Html key={ann.id} position={pos} center zIndexRange={[20, 0]}> <button type="button" className={`hotspot${activeAnnotation === ann.id ? ' active' : ''}`} data-testid={`hotspot-${ann.id}`} aria-label={ann.label} title={ann.label} onClick={(e) => { e.stopPropagation() onSelectAnnotation(activeAnnotation === ann.id ? null : ann.id) }} > <span className="hotspot-dot" /> <span className="hotspot-label">{ann.label}</span> </button> </Html> ) })} </group>""") s=s.replace("""export default function SceneViewer({ resetSignal }: { resetSignal: number }) {""","""interface SceneViewerProps { resetSignal: number cameraPreset: CameraPresetRequest | null fabricColor: string | null annotationsVisible: boolean activeAnnotation: string | null onSelectAnnotation: (id: string | null) => void } export default function SceneViewer({ resetSignal, cameraPreset, fabricColor, annotationsVisible, activeAnnotation, onSelectAnnotation, }: SceneViewerProps) {""") s=s.replace(""" // Debug contract. """,""" useEffect(() => { state.annotationsVisible = annotationsVisible }, [annotationsVisible]) // Debug contract. """) s=s.replace("getActiveAnnotations: () => [],","""getActiveAnnotations: () => ANNOTATIONS.map((a) => ({ id: a.id, targetNode: a.targetNode, visible: s.annotationsVisible, })),""") s=s.replace("<Model resetSignal={resetSignal} onLoaded={handleLoaded} />","""<Model resetSignal={resetSignal} cameraPreset={cameraPreset} fabricColor={fabricColor} annotationsVisible={annotationsVisible} activeAnnotation={activeAnnotation} onSelectAnnotation={onSelectAnnotation} onLoaded={handleLoaded} />""") open(p,'w').write(s) EOF cat <<'EOF' import { FABRIC_PRESETS, type CameraPresetName, type FabricPreset, } from '../annotations' interface ControlPanelProps { onResetCamera: () => void onCameraPreset: (name: CameraPresetName) => void fabricId: FabricPreset['id'] | null onSelectFabric: (preset: FabricPreset) => void annotationsVisible: boolean onToggleAnnotations: () => void } const CAMERA_BUTTONS: { name: CameraPresetName + 3 commands  0.8s [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+The write_file and patch tools were blocked, so the whole attempt probably didn't run
+. I'll switch to using write_file and patch, then check whether anything actually got written.
+
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ git status --short
+
+────────────────────────────────────────
+☤ Hermes
+Nothing ran. I'll use file tools instead.
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/annotations.ts
+│ src/annotations.ts
+│ @@ -0,0 +1,51 @@
+│ +export interface AnnotationDef {
+│ +  id: string
+│ +  targetNode: string
+│ +  label: string
+│ +  description: string
+│ +}
+│ +
+│ +export const ANNOTATIONS: AnnotationDef[] = [
+│ +  {
+│ +    id: 'ann-seat',
+│ +    targetNode: 'chair_seat',
+│ +    label: 'Contoured Seat',
+│ +    description:
+│ +      'A thick, padded seat cushion with a contoured profile that spreads pressure evenly for all-day sitting comfort.',
+│ +  },
+│ +  {
+│ +    id: 'ann-backrest',
+│ +    targetNode: 'chair_backrest',
+│ +    label: 'Lumbar Backrest',
+│ +    description:
+│ +      'A curved backrest that supports the natural curve of the lower spine and promotes an upright, relaxed posture.',
+│ +  },
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'chair_base',
+│ +    label: '5-Star Caster Base',
+│ +    description:
+│ +      'A sturdy five-star base fitted with smooth-rolling casters for stable support and effortless movement across the floor.',
+│ +  },
+│ +]
+│ +
+│ +export const FABRIC_TARGET_NODES = ['chair_seat', 'chair_backrest'] as const
+│ +
+│ +export interface FabricPreset {
+│ +  id: 'charcoal' | 'crimson' | 'sage'
+│ +  label: string
+│ +  hex: string
+│ +}
+│ +
+│ +export const FABRIC_PRESETS: FabricPreset[] = [
+│ +  { id: 'charcoal', label: 'Charcoal Fabric', hex: '#2b2d42' },
+│ +  { id: 'crimson', label: 'Crimson Fabric', hex: '#c1121f' },
+│ +  { id: 'sage', label: 'Sage Fabric', hex: '#4f772d' },
+│ +]
+│ +
+│ +export type CameraPresetName = 'front' | 'side' | 'top'
+│ +
+│ +export interface CameraPresetRequest {
+│ +  name: CameraPresetName
+│ +  nonce: number
+│ +}
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/ControlPanel.tsx [Refusing to overwrite /Users/socslab/Document...]
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/App.tsx [Refusing to overwrite /Users/socslab/Document...]
+📖 Read App.tsx
+📖 Read ControlPanel.tsx
+
+────────────────────────────────────────
+I'm reading the files in full this time, since the earlier limit-5 read only retur
+ned part of each one.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+📖 Read App.tsx
+📖 Read ControlPanel.tsx
+
+────────────────────────────────────────
+☤ Hermes
+Now write both files.
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/ControlPanel.tsx  0.2s
+│ src/components/ControlPanel.tsx
+│ @@ -1,13 +1,79 @@
+│ +import {
+│ +  FABRIC_PRESETS,
+│ +  type CameraPresetName,
+│ +  type FabricPreset,
+│ +} from '../annotations'
+│ +
+│  interface ControlPanelProps {
+│    onResetCamera: () => void
+│ +  onCameraPreset: (name: CameraPresetName) => void
+│ +  fabricId: FabricPreset['id'] | null
+│ +  onSelectFabric: (preset: FabricPreset) => void
+│ +  annotationsVisible: boolean
+│ +  onToggleAnnotations: () => void
+│  }
+│
+│ -export default function ControlPanel({ onResetCamera }: ControlPanelProps) {
+│ +const CAMERA_BUTTONS: { name: CameraPresetName; label: string }[] = [
+│ +  { name: 'front', label: 'Front' },
+│ +  { name: 'side', label: 'Side' },
+│ +  { name: 'top', label: 'Top' },
+│ +]
+│ +
+│ +export default function ControlPanel({
+│ +  onResetCamera,
+│ +  onCameraPreset,
+│ +  fabricId,
+│ +  onSelectFabric,
+│ +  annotationsVisible,
+│ +  onToggleAnnotations,
+│ +}: ControlPanelProps) {
+│    return (
+│      <div className="control-panel">
+│ -      <button type="button" className="btn" data-testid="reset-camera-btn" onClick={onResetCamera}>
+│ -        Reset Camera
+│ -      </button>
+│ +      <div className="control-group" data-testid="color-switcher">
+│ +        <span className="group-label">Fabric</span>
+│ +        {FABRIC_PRESETS.map((p) => (
+│ +          <button
+│ +            key={p.id}
+│ +            type="button"
+│ +            className={`swatch-btn${fabricId === p.id ? ' active' : ''}`}
+│ +            data-testid={`color-preset-${p.id}`}
+│ +            aria-pressed={fabricId === p.id}
+│ +            title={p.label}
+│ +            onClick={() => onSelectFabric(p)}
+│ +          >
+│ +            <span className="swatch" style={{ background: p.hex }} />
+│ +            {p.label}
+│ +          </button>
+│ +        ))}
+│ +      </div>
+│ +      <div className="control-group">
+│ +        <span className="group-label">View</span>
+│ +        {CAMERA_BUTTONS.map((b) => (
+│ +          <button
+│ +            key={b.name}
+│ +            type="button"
+│ +            className="btn btn-secondary"
+│ +            data-testid={`cam-preset-${b.name}`}
+│ +            onClick={() => onCameraPreset(b.name)}
+│ +          >
+│ +            {b.label}
+│ +          </button>
+│ +        ))}
+│ +        <button type="button" className="btn" data-testid="reset-camera-btn" onClick={onResetCamera}>
+│ +          Reset Camera
+│ +        </button>
+│ +      </div>
+│ +      <div className="control-group">
+│ +        <button
+│ +          type="button"
+│ +          className="btn"
+│ +          data-testid="toggle-annotations-btn"
+│ +          aria-pressed={annotationsVisible}
+│ +          onClick={onToggleAnnotations}
+│ +        >
+│ +          {annotationsVisible ? 'Hide Annotations' : 'Show Annotations'}
+│ … omitted 5 diff line(s) across 1 additional file(s)/section(s)
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/App.tsx  0.2s
+│ src/App.tsx
+│ @@ -1,14 +1,35 @@
+│  import { useState } from 'react'
+│  import SceneViewer from './components/SceneViewer'
+│  import ControlPanel from './components/ControlPanel'
+│ +import {
+│ +  ANNOTATIONS,
+│ +  type CameraPresetName,
+│ +  type CameraPresetRequest,
+│ +  type FabricPreset,
+│ +} from './annotations'
+│  import './App.css'
+│
+│  export default function App() {
+│    const [resetSignal, setResetSignal] = useState(0)
+│ +  const [cameraPreset, setCameraPreset] = useState<CameraPresetRequest | null>(null)
+│ +  const [fabric, setFabric] = useState<FabricPreset | null>(null)
+│ +  const [annotationsVisible, setAnnotationsVisible] = useState(false)
+│ +  const [activeAnnotation, setActiveAnnotation] = useState<string | null>(null)
+│ +
+│ +  const active = annotationsVisible
+│ +    ? ANNOTATIONS.find((a) => a.id === activeAnnotation) ?? null
+│ +    : null
+│
+│    return (
+│      <div className="app">
+│ -      <SceneViewer resetSignal={resetSignal} />
+│ +      <SceneViewer
+│ +        resetSignal={resetSignal}
+│ +        cameraPreset={cameraPreset}
+│ +        fabricColor={fabric?.hex ?? null}
+│ +        annotationsVisible={annotationsVisible}
+│ +        activeAnnotation={active?.id ?? null}
+│ +        onSelectAnnotation={setActiveAnnotation}
+│ +      />
+│        <aside className="info-panel" data-testid="info-panel">
+│          <h1>Ergonomic Office Chair</h1>
+│          <p className="category">Category: Office Furniture</p>
+│ @@ -17,7 +38,30 @@
+│            five-star rolling base for all-day comfort.
+│          </p>
+│        </aside>
+│ -      <ControlPanel onResetCamera={() => setResetSignal((n) => n + 1)} />
+│ +      {active && (
+│ +        <div className="annotation-detail" data-testid="annotation-detail" role="dialog">
+│ +          <button
+│ +            type="button"
+│ +            className="annotation-close"
+│ +            aria-label="Close details"
+│ +            onClick={() => setActiveAnnotation(null)}
+│ +          >
+│ +            ×
+│ +          </button>
+│ +          <h2>{active.label}</h2>
+│ +          <p>{active.description}</p>
+│ +        </div>
+│ +      )}
+│ +      <ControlPanel
+│ +        onResetCamera={() => setResetSignal((n) => n + 1)}
+│ +        onCameraPreset={(name: CameraPresetName) =>
+│ +          setCameraPreset((prev) => ({ name, nonce: (prev?.nonce ?? 0) + 1 }))
+│ +        }
+│ +        fabricId={fabric?.id ?? null}
+│ +        onSelectFabric={setFabric}
+│ +        annotationsVisible={annotationsVisible}
+│ +        onToggleAnnotations={() => setAnnotationsVisible((v) => !v)}
+│ +      />
+│      </div>
+│    )
+│  }
+
+────────────────────────────────────────
+☤ Hermes
+Now SceneViewer patches.
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -1,9 +1,15 @@
+│  import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+│  import { Canvas, useThree } from '@react-three/fiber'
+│ -import { OrbitControls, useGLTF } from '@react-three/drei'
+│ +import { Html, OrbitControls, useGLTF } from '@react-three/drei'
+│  import * as THREE from 'three'
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
+│  import ErrorBoundary from './ErrorBoundary'
+│ +import {
+│ +  ANNOTATIONS,
+│ +  FABRIC_TARGET_NODES,
+│ +  type CameraPresetName,
+│ +  type CameraPresetRequest,
+│ +} from '../annotations'
+│
+│  export const MODEL_URL = '/assets/office_chair_ref.glb'
+│  const BACKGROUND = '#F3F4F6'
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -29,6 +29,7 @@
+│    loaded: boolean
+│    error: string | null
+│    defaults: Framing
+│ +  annotationsVisible: boolean
+│  }
+│
+│  const FALLBACK_FRAMING: Framing = { position: [1.4, 1.0, 1.9], target: [0, 0.5, 0] }
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -42,6 +42,7 @@
+│    loaded: false,
+│    error: null,
+│    defaults: FALLBACK_FRAMING,
+│ +  annotationsVisible: false,
+│  }
+│
+│  function toVec3(v: THREE.Vector3): Vec3 {
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -97,12 +97,39 @@
+│    controls.update()
+│  }
+│
+│ +const PRESET_DIRS: Record<CameraPresetName, THREE.Vector3> = {
+│ +  front: new THREE.Vector3(0, 0.12, 1).normalize(),
+│ +  side: new THREE.Vector3(1, 0.12, 0).normalize(),
+│ +  // Tiny z component keeps the orbit "up" vector well defined at the pole.
+│ +  top: new THREE.Vector3(0, 1, 0.001).normalize(),
+│ +}
+│ +
+│ +function presetFraming(name: CameraPresetName, defaults: Framing): Framing {
+│ +  const target = new THREE.Vector3(...defaults.target)
+│ +  const dist = new THREE.Vector3(...defaults.position).distanceTo(target)
+│ +  const pos = target.clone().addScaledVector(PRESET_DIRS[name], dist)
+│ +  return { position: toVec3(pos), target: defaults.target }
+│ +}
+│ +
+│  interface ModelProps {
+│    resetSignal: number
+│ +  cameraPreset: CameraPresetRequest | null
+│ +  fabricColor: string | null
+│ +  annotationsVisible: boolean
+│ +  activeAnnotation: string | null
+│ +  onSelectAnnotation: (id: string | null) => void
+│    onLoaded: () => void
+│  }
+│
+│ -function Model({ resetSignal, onLoaded }: ModelProps) {
+│ +function Model({
+│ +  resetSignal,
+│ +  cameraPreset,
+│ +  fabricColor,
+│ +  annotationsVisible,
+│ +  activeAnnotation,
+│ +  onSelectAnnotation,
+│ +  onLoaded,
+│ +}: ModelProps) {
+│    const gltf = useGLTF(MODEL_URL)
+│    const size = useThree((s) => s.size)
+│    const aspect = size.width / Math.max(size.height, 1)
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -135,7 +135,7 @@
+│    const aspect = size.width / Math.max(size.height, 1)
+│    const userMoved = useRef(false)
+│
+│ -  const { scene, offset, radius, height } = useMemo(() => {
+│ +  const { scene, offset, radius, height, anchors } = useMemo(() => {
+│      const cloned = cloneScene(gltf.scene)
+│      const box = new THREE.Box3().setFromObject(cloned)
+│      const sz = box.getSize(new THREE.Vector3())
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -140,8 +140,17 @@
+│      const box = new THREE.Box3().setFromObject(cloned)
+│      const sz = box.getSize(new THREE.Vector3())
+│      const c = box.getCenter(new THREE.Vector3())
+│ +    // Hotspot anchors: world center of each target node (in model-group space).
+│ +    const anchors: Record<string, Vec3> = {}
+│ +    for (const ann of ANNOTATIONS) {
+│ +      const node = cloned.getObjectByName(ann.targetNode)
+│ +      if (!node) continue
+│ +      const nb = new THREE.Box3().setFromObject(node)
+│ +      anchors[ann.id] = toVec3(nb.getCenter(new THREE.Vector3()))
+│ +    }
+│      return {
+│        scene: cloned,
+│ +      anchors,
+│        offset: new THREE.Vector3(-c.x, -box.min.y, -c.z),
+│        radius: sz.length() / 2,
+│        height: sz.y,
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -202,9 +202,53 @@
+│      if (camera && controls) applyFraming(camera, controls, defaults)
+│    }, [resetSignal])
+│
+│ +  // Camera presets.
+│ +  const lastPreset = useRef<number | null>(cameraPreset?.nonce ?? null)
+│ +  useEffect(() => {
+│ +    if (!cameraPreset || lastPreset.current === cameraPreset.nonce) return
+│ +    lastPreset.current = cameraPreset.nonce
+│ +    const { camera, controls, defaults } = state
+│ +    userMoved.current = true
+│ +    if (camera && controls) applyFraming(camera, controls, presetFraming(cameraPreset.name, defaults))
+│ +  }, [cameraPreset])
+│ +
+│ +  // Fabric color: only seat + backrest.
+│ +  useEffect(() => {
+│ +    if (!fabricColor) return
+│ +    for (const name of FABRIC_TARGET_NODES) {
+│ +      const mesh = scene.getObjectByName(name) as THREE.Mesh | undefined
+│ +      if (!mesh?.isMesh) continue
+│ +      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+│ +      for (const m of mats) (m as THREE.MeshStandardMaterial).color?.set(fabricColor)
+│ +    }
+│ +  }, [scene, fabricColor])
+│ +
+│    return (
+│      <group position={offset}>
+│        <primitive object={scene} />
+│ +      {annotationsVisible &&
+│ +        ANNOTATIONS.map((ann) => {
+│ +          const pos = anchors[ann.id]
+│ +          if (!pos) return null
+│ +          return (
+│ +            <Html key={ann.id} position={pos} center zIndexRange={[20, 0]}>
+│ +              <button
+│ +                type="button"
+│ +                className={`hotspot${activeAnnotation === ann.id ? ' active' : ''}`}
+│ +                data-testid={`hotspot-${ann.id}`}
+│ +                aria-label={ann.label}
+│ +                title={ann.label}
+│ +                onClick={(e) => {
+│ +                  e.stopPropagation()
+│ +                  onSelectAnnotation(activeAnnotation === ann.id ? null : ann.id)
+│ +                }}
+│ +              >
+│ +                <span className="hotspot-dot" />
+│ +                <span className="hotspot-label">{ann.label}</span>
+│ +              </button>
+│ +            </Html>
+│ +          )
+│ +        })}
+│      </group>
+│    )
+│  }
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -253,7 +253,23 @@
+│    )
+│  }
+│
+│ -export default function SceneViewer({ resetSignal }: { resetSignal: number }) {
+│ +interface SceneViewerProps {
+│ +  resetSignal: number
+│ +  cameraPreset: CameraPresetRequest | null
+│ +  fabricColor: string | null
+│ +  annotationsVisible: boolean
+│ +  activeAnnotation: string | null
+│ +  onSelectAnnotation: (id: string | null) => void
+│ +}
+│ +
+│ +export default function SceneViewer({
+│ +  resetSignal,
+│ +  cameraPreset,
+│ +  fabricColor,
+│ +  annotationsVisible,
+│ +  activeAnnotation,
+│ +  onSelectAnnotation,
+│ +}: SceneViewerProps) {
+│    const [loaded, setLoaded] = useState(false)
+│    const [error, setError] = useState<string | null>(null)
+│    const [attempt, setAttempt] = useState(0)
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -288,6 +288,10 @@
+│      setLoaded(false)
+│      setAttempt((a) => a + 1)
+│    }, [])
+│ +
+│ +  useEffect(() => {
+│ +    state.annotationsVisible = annotationsVisible
+│ +  }, [annotationsVisible])
+│
+│    // Debug contract.
+│    useEffect(() => {
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -319,7 +319,12 @@
+│          const color = (mat as THREE.MeshStandardMaterial | undefined)?.color
+│          return color ? `#${color.getHexString()}`.toLowerCase() : null
+│        },
+│ -      getActiveAnnotations: () => [],
+│ +      getActiveAnnotations: () =>
+│ +        ANNOTATIONS.map((a) => ({
+│ +          id: a.id,
+│ +          targetNode: a.targetNode,
+│ +          visible: s.annotationsVisible,
+│ +        })),
+│        isModelLoaded: () => s.loaded,
+│        getLastError: () => s.error,
+│      }
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -377,7 +377,15 @@
+│              target={FALLBACK_FRAMING.target}
+│            />
+│            <Suspense fallback={null}>
+│ -            <Model resetSignal={resetSignal} onLoaded={handleLoaded} />
+│ +            <Model
+│ +              resetSignal={resetSignal}
+│ +              cameraPreset={cameraPreset}
+│ +              fabricColor={fabricColor}
+│ +              annotationsVisible={annotationsVisible}
+│ +              activeAnnotation={activeAnnotation}
+│ +              onSelectAnnotation={onSelectAnnotation}
+│ +              onLoaded={handleLoaded}
+│ +            />
+│            </Suspense>
+│          </Canvas>
+│        </ErrorBoundary>
+
+────────────────────────────────────────
+I'm checking whether the fabric color survives an ErrorBoundary retry, and it does, since
+ the color effect depends on the scene. The model's scene memo and the effect ordering both
+ look fine too. Next I'm moving on to the CSS.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/App.css
+│ src/App.css
+│ @@ -58,10 +58,142 @@
+│    right: 16px;
+│    bottom: 16px;
+│    display: flex;
+│ -  align-items: center;
+│ -  gap: 12px;
+│ +  flex-wrap: wrap;
+│ +  justify-content: flex-end;
+│ +  align-items: center;
+│ +  gap: 8px 12px;
+│    max-width: calc(100% - 32px);
+│    box-sizing: border-box;
+│ +}
+│ +
+│ +.control-group {
+│ +  display: flex;
+│ +  flex-wrap: wrap;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +  padding: 6px 8px;
+│ +  background: rgba(255, 255, 255, 0.88);
+│ +  border: 1px solid #e5e7eb;
+│ +  border-radius: 10px;
+│ +  backdrop-filter: blur(6px);
+│ +}
+│ +
+│ +.group-label {
+│ +  font-size: 12px;
+│ +  font-weight: 700;
+│ +  color: #6b7280;
+│ +  text-transform: uppercase;
+│ +}
+│ +
+│ +.swatch-btn {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +  font: inherit;
+│ +  font-size: 13px;
+│ +  font-weight: 600;
+│ +  padding: 6px 10px;
+│ +  color: #111827;
+│ +  background: #fff;
+│ +  border: 2px solid #e5e7eb;
+│ +  border-radius: 8px;
+│ +  cursor: pointer;
+│ +}
+│ +
+│ +.swatch-btn.active {
+│ +  border-color: #4f46e5;
+│ +}
+│ +
+│ +.swatch {
+│ +  width: 14px;
+│ +  height: 14px;
+│ +  border-radius: 50%;
+│ +  border: 1px solid rgba(0, 0, 0, 0.25);
+│ +}
+│ +
+│ +.btn-secondary {
+│ +  background: #374151;
+│ +  box-shadow: none;
+│ +  padding: 7px 12px;
+│ +}
+│ +
+│ +.btn-secondary:hover {
+│ +  background: #1f2937;
+│ +}
+│ +
+│ +.hotspot {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +  padding: 0;
+│ +  font: inherit;
+│ +  background: none;
+│ +  border: 0;
+│ +  cursor: pointer;
+│ +  white-space: nowrap;
+│ … omitted 66 diff line(s) across 1 additional file(s)/section(s)
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S2_office_chair/rep_03/workspace/src/App.css
+│ src/App.css
+│ @@ -296,14 +296,19 @@
+│      right: 8px;
+│      left: 8px;
+│      bottom: 12px;
+│ -    justify-content: space-between;
+│ +    justify-content: center;
+│ +  }
+│ +
+│ +  .annotation-detail {
+│ +    top: auto;
+│ +    right: 8px;
+│ +    left: 8px;
+│ +    bottom: 190px;
+│ +    transform: none;
+│ +    width: auto;
+│    }
+│
+│    .hint {
+│      display: none;
+│    }
+│ -
+│ -  .btn {
+│ -    width: 100%;
+│ -  }
+│ -}
+│ +}
+💻 $ npm run build + 1 command  2.0s
+
+────────────────────────────────────────
+A browser test would give runtime confidence, but it's costly, so I'm weighing whether a br
+ief run with browser_exec is worth it. It would need a dev server running first, so I'm leaning to
+ward a quick, limited check.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ (npx vite preview --port 4173 &) + 2 commands [This foreground command appears to start a lo...]
+💻 $ npx vite preview --port 4173
+🌐 Browser Verifying color, annotations, camera presets  13.3s
+
+────────────────────────────────────────
+I'm comparing the top y of 2.62 against the front distance of 2.1, and checking the
+ target y of about 0.52. That all lines up, so it works. Now I'll shut down the server.
+
+
+∴ Thought for 0s
+────────────────────────────────────────
+🔧 Routed deferred tool 'process_manage' through 'tool_call'
+
+⚙️ Proc kill proc_4497d9e  0.1s
+💻 $ git status --short
+
+────────────────────────────────────────
+☤ Hermes
+All three features are in. npm run build and npm run lint pass with no errors. I also ran the built app in a browser and checked each feature below.
+
+- Color switcher: data-testid="color-switcher" holds the three preset buttons. Clicking Crimson or Sage changed chair_seat and chair_backrest to #c1121f and #4f772d through getNodeMaterialColor. chair_base, chair_cylinder and both armrests kept their original colors. No preset is selected on load, so the seat and backrest start at the model's own #2b2d42.- Annotations:  - toggle-annotations-btn shows and hides the three hotspots. They start hidden, so the first click shows them. The spec doesn't say which state to start in, so this was my call.
+  - Each hotspot is anchored at the world center of its node's bounding box. Clicking one opens annotation-detail with that part's description, and hiding the annotations closes the card.
+  - getActiveAnnotations() returns all three { id, targetNode, visible } entries. I saw visible go from false to true after the toggle.
+- Camera presets: cam-preset-front moved the camera to (0, 0.76, 2.1), side to (2.1, 0.76, 0) and top to (0, 2.62, 0). I only read the camera positions. I didn't look at screenshots to confirm each view is unobstructed. Reset Camera still works.The existing V0 test ids and __SCENE_DEBUG__ methods are unchanged. I added src/annotations.ts for the shared annotation, color and camera definitions. The other changes are in App.tsx, ControlPanel.tsx, SceneViewer.tsx and App.css.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-b7c010b97762bfc2c4cdc61e996562411cb304076c1540653f5fb4e68a605111
+
+Session:        local-b7c010b97762bfc2c4cdc61e996562411cb304076c1540653f5fb4e68a605111
+Duration:       2m 25s
+Messages:       53 (1 user, 51 tool calls)

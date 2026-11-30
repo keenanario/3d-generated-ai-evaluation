@@ -1,0 +1,556 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S3: Articulated Robot Arm)
+
+## Objective
+Extend the V0 Robot Arm viewer with per-part industrial coating color customization, 3D hotspot annotations, and camera view presets. All V0 features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 industrial finish presets:
+     - Industrial Orange (`#e85d04`) — button `data-testid="color-preset-orange"`
+     - Stealth Charcoal (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Olive Green (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`robot_turret`**, **`robot_arm_lower`**, and **`robot_arm_upper`**. Do NOT alter `robot_base`, `robot_joint_shoulder`, `robot_joint_elbow`, `robot_wrist`, `robot_gripper_left`, or `robot_gripper_right`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of these GLB nodes:
+     - `robot_base` — ID: `ann-base`, Label: `"Pedestal Base"` (`data-testid="hotspot-ann-base"`)
+     - `robot_joint_elbow` — ID: `ann-elbow`, Label: `"Elbow Actuator"` (`data-testid="hotspot-ann-elbow"`)
+     - `robot_wrist` — ID: `ann-wrist`, Label: `"Wrist & Gripper Mount"` (`data-testid="hotspot-ann-wrist"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top (`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+✗ $ git ls-files | grep -v node_modules + 2 commands [exit 1]
+💻 $ cat src/App.tsx src/components/*.tsx src/debug/sceneStore.ts src/types/debug.ts + 1 command
+
+────────────────────────────────────────
+I'm settling on a small shared store, subscribed through useSyncExternalStore, to
+ hold the annotation state and the current detail selection, with the active color kept as
+ UI state. For the hotspots, I'll use drei's Html inside the canvas, anchored to each node's world center from
+ a Box3, with the data-testid placed on the button. I'm leaving occlusion off so they
+ stay always visible.
+
+I'm working through the camera presets now: the front view looks down from the +Z side, and the top
+ view sits slightly offset so the controls don't hit a gimbal edge. For annotations,
+ I'm leaning toward returning all three with a visible flag, since the spec's wording is ambiguous
+ about whether hidden ones should appear at all.
+
+I'm setting the hotspot positions in world coordinates through drei's Html, with the annotation card k
+ept outside the canvas, and I'm making the default color the one from V0. After a model reload,
+ I'll reapply the selected color in the model's layout effect.
+
+∴ Thought for 6s
+────────────────────────────────────────
+
+✗ $ python3 - <<'EOF' import re p='src/debug/sceneStore.ts' s=open(p).read() s=s.replace("import type { Object3D, PerspectiveCamera, Vector3 } from 'three'","import { Box3, Vector3, type Mesh, type Object3D, type PerspectiveCamera } from 'three'") s=s.replace(""" resetCamera: (() => void) | null } """,""" resetCamera: (() => void) | null setCameraPose: ((pos: [number, number, number], target: [number, number, number]) => void) | null } """) s=s.replace(" resetCamera: null,\n}\n",""" resetCamera: null, setCameraPose: null, } // ---- Camera presets ------------------------------------------------------- export type CameraPresetId = 'front' | 'side' | 'top' export const CAMERA_PRESETS: Record<CameraPresetId, [number, number, number]> = { front: [0, 0.45, 1.7], side: [1.7, 0.45, 0], top: [0, 1.9, 0.08], } export function applyCameraPreset(id: CameraPresetId): void { sceneStore.setCameraPose?.(CAMERA_PRESETS[id], DEFAULT_CONTROLS_TARGET) } // ---- Colour presets ------------------------------------------------------- export const COLORABLE_NODES = ['robot_turret', 'robot_arm_lower', 'robot_arm_upper'] as const export const COLOR_PRESETS = [ { id: 'orange', label: 'Industrial Orange', hex: '#e85d04' }, { id: 'charcoal', label: 'Stealth Charcoal', hex: '#2b2d42' }, { id: 'sage', label: 'Olive Green', hex: '#4f772d' }, ] as const // ---- Annotations ---------------------------------------------------------- export interface AnnotationDef { id: string targetNode: string label: string description: string } export const ANNOTATIONS: AnnotationDef[] = [ { id: 'ann-base', targetNode: 'robot_base', label: 'Pedestal Base', description: 'The fixed pedestal anchors the manipulator to the floor and carries the turret bearing that provides the base rotation axis.', }, { id: 'ann-elbow', targetNode: 'robot_joint_elbow', label: 'Elbow Actuator', description: 'The elbow actuator joins the lower and upper arm segments and drives the second pitch axis, extending or folding the reach of the arm.', }, { id: 'ann-wrist', targetNode: 'robot_wrist', label: 'Wrist & Gripper Mount', description: 'The wrist orients the end effector and provides the mounting flange for the two-finger parallel gripper.', }, ] // ---- Reactive UI state (useSyncExternalStore) ----------------------------- export interface UiState { annotationsVisible: boolean selectedAnnotation: string | null colorPreset: string | null } let uiState: UiState = { annotationsVisible: false, selectedAnnotation: null, colorPreset: null } const listeners = new Set<() => void>() export function subscribeUi(fn: () => void): () => void { listeners.add(fn) return () => { listeners.delete(fn) } } export function getUiState(): UiState { return uiState } function setUiState(patch: Partial<UiState>): void { uiState = { ...uiState, ...patch } listeners.forEach((l) => l()) } export function toggleAnnotations(): void { const next = !uiState.annotationsVisible setUiState({ annotationsVisible: next, selectedAnnotation: next ? uiState.selectedAnnotation : null }) } export function selectAnnotation(id: string | null): void { setUiState({ selectedAnnotation: id }) } function applyColorToNodes(hex: string): void { for (const name of COLORABLE_NODES) { const node = findByName(name) as Mesh | null if (!node) continue const mats = Array.isArray(node.material) ? node.material : [node.material] for (const m of mats) { const c = (m as { color?: { set: (v: string) => void } } | undefined)?.color c?.set(hex) } } } export function applyColorPreset(id: string): void { const preset = COLOR_PRESETS.find((p) => p.id === id) if (!preset) return applyColorToNodes(preset.hex) setUiState({ colorPreset: id }) } /** Re-apply the chosen preset (e.g. after the model is reloaded). */ export function reapplyColorPreset(): void { const preset = COLOR_PRESETS.find((p) => p.id === uiState.colorPreset) if (preset) applyColorToNodes(preset.hex) } /** World-space centre of a named node, or null if it is not loaded. */ export function getNodeWorldCenter(name: string): Vector3 | null { const node = findByName(name) if (!node) return null node.updateWorldMatrix(true, true) const box = new Box3().setFromObject(node) if (box.isEmpty()) return node.getWorldPosition(new Vector3()) return box.getCenter(new Vector3()) } """,1) s=s.replace("function findByName","export function findByName",1) if False else s s=s.replace("getActiveAnnotations: () => [],","""getActiveAnnotations: () => ANNOTATIONS.map((a) => ({ id: a.id, targetNode: a.targetNode, visible: uiState.annotationsVisible && sceneStore.loaded, })),""") open(p,'w').write(s) p='src/components/SceneViewer.tsx' s=open(p).read() s=s.replace("import { OrbitControls, useGLTF }","import { Html, OrbitControls, useGLTF }") s=s.replace("import { Suspense,","import { Suspense, useSyncExternalStore,") s=s.replace("""import { DEFAULT_CAMERA_POSITION,""","""import { ANNOTATIONS, getNodeWorldCenter, getUiState, reapplyColorPreset, selectAnnotation, subscribeUi, DEFAULT_CAMERA_POSITION,""") s=s.replace(" sceneStore.error = null\n onLoaded()"," sceneStore.error = null\n reapplyColorPreset()\n onLoaded()") s=s.replace(""" return () => { sceneStore.camera = null""",""" sceneStore.setCameraPose = (pos, target) => { const controls = controlsRef.current if (!controls) return const damping = controls.enableDamping controls.enableDamping = false controls.update() camera.position.set(...pos) controls.target.set(...target) camera.lookAt(controls.target) controls.update() controls.enableDamping = damping } return () => { sceneStore.setCameraPose = null sceneStore.camera = null""") s=s.replace("function Rig()","""function Hotspots() { const ui = useSyncExternalStore(subscribeUi, getUiState) const positions = useMemo( () => ANNOTATIONS.map((a) => { const c = getNodeWorldCenter(a.targetNode) return c ? ([c.x, c.y, c.z] as [number, number, number]) : null }), [], ) if (!ui.annotationsVisible) return null return ( <> {ANNOTATIONS.map((a, i) => { const pos = positions[i] if (!pos) return null const active = ui.selectedAnnotation === a.id return ( <Html key={a.id} position={pos} center zIndexRange={[3, 0]}> <button type="button" className={`hotspot${active ? ' active' : ''}`} data-testid={`hotspot-${a.id}`} aria-label={a.label} aria-pressed={active} onClick={() => selectAnnotation(active ? null : a.id)} > <span className="hotspot-dot" /> <span className="hotspot-label">{a.label}</span> </button> </Html> ) })} </> ) } function Rig()""",1) s=s.replace(""" <Model onLoaded={handleLoaded} /> """,""" <Model onLoaded={handleLoaded} /> <HotspotsGate /> """) s=s.replace("export default function SceneViewer","""function HotspotsGate() { // Hotspots are computed from the loaded model, so mount only once it is in the store. const [ready, setReady] = useState(false) useEffect(() => { setReady(sceneStore.loaded) }, []) return ready ? <Hotspots /> : null } export default function SceneViewer""") open(p,'w').write(s) EOF  0.3s [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+I'm going to rewrite the files whole with write_file rather than patching them. For
+ HotspotsGate, I'm weighing whether to rely on effect ordering after Model mounts, which
+ seems to work since layout effects run first. A simpler option is to pass the `loaded` state down
+ from SceneViewer, and I'm leaning toward that, with the hotspots rendered inside the Suspense only once
+ `loaded` is true.
+
+I'm checking that SceneViewer remounts the whole tree on retry, since the ErrorBoundary res
+ets everything, which should be fine.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_03/workspace/src/debug/sceneStore.ts [Refusing to overwrite /Users/socslab/Document...]
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_03/workspace/src/components/ControlPanel.tsx [Refusing to overwrite /Users/socslab/Document...]
+
+────────────────────────────────────────
+☤ Hermes
+I need to read the files first via read_file.
+────────────────────────────────────────
+
+📖 Read sceneStore.ts
+📖 Read ControlPanel.tsx
+📖 Read SceneViewer.tsx
+
+────────────────────────────────────────
+I need the full sceneStore file, all 71 lines, so I'll read the rest of it.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+📖 Read sceneStore.ts L6
+
+────────────────────────────────────────
+☤ Hermes
+Now rewrite both files (re-issuing the same content).
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_03/workspace/src/debug/sceneStore.ts  0.2s
+│ src/debug/sceneStore.ts
+│ @@ -1,4 +1,4 @@
+│ -import type { Object3D, PerspectiveCamera, Vector3 } from 'three'
+│ +import { Box3, Vector3, type Mesh, type Object3D, type PerspectiveCamera } from 'three'
+│  import type { SceneDebugHandle } from '../types/debug'
+│
+│  export const MODEL_URL = `${import.meta.env.BASE_URL}assets/robot_arm_ref.glb`
+│ @@ -9,6 +9,8 @@
+│  interface ControlsLike {
+│    target: Vector3
+│  }
+│ +
+│ +type Vec3 = [number, number, number]
+│
+│  interface SceneStore {
+│    camera: PerspectiveCamera | null
+│ @@ -17,6 +19,7 @@
+│    loaded: boolean
+│    error: string | null
+│    resetCamera: (() => void) | null
+│ +  setCameraPose: ((pos: Vec3, target: Vec3) => void) | null
+│  }
+│
+│  export const sceneStore: SceneStore = {
+│ @@ -26,10 +29,100 @@
+│    loaded: false,
+│    error: null,
+│    resetCamera: null,
+│ +  setCameraPose: null,
+│  }
+│
+│  export function resetCamera(): void {
+│    sceneStore.resetCamera?.()
+│ +}
+│ +
+│ +// ---- Camera presets -------------------------------------------------------
+│ +export type CameraPresetId = 'front' | 'side' | 'top'
+│ +
+│ +export const CAMERA_PRESETS: Record<CameraPresetId, Vec3> = {
+│ +  front: [0, 0.45, 1.7],
+│ +  side: [1.7, 0.45, 0],
+│ +  top: [0, 1.9, 0.08],
+│ +}
+│ +
+│ +export function applyCameraPreset(id: CameraPresetId): void {
+│ +  sceneStore.setCameraPose?.(CAMERA_PRESETS[id], DEFAULT_CONTROLS_TARGET)
+│ +}
+│ +
+│ +// ---- Colour presets -------------------------------------------------------
+│ +export const COLORABLE_NODES = ['robot_turret', 'robot_arm_lower', 'robot_arm_upper'] as const
+│ +
+│ +export const COLOR_PRESETS = [
+│ +  { id: 'orange', label: 'Industrial Orange', hex: '#e85d04' },
+│ +  { id: 'charcoal', label: 'Stealth Charcoal', hex: '#2b2d42' },
+│ +  { id: 'sage', label: 'Olive Green', hex: '#4f772d' },
+│ +] as const
+│ +
+│ +// ---- Annotations ----------------------------------------------------------
+│ +export interface AnnotationDef {
+│ +  id: string
+│ +  targetNode: string
+│ +  label: string
+│ +  description: string
+│ +}
+│ +
+│ +export const ANNOTATIONS: AnnotationDef[] = [
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'robot_base',
+│ +    label: 'Pedestal Base',
+│ +    description:
+│ +      'The fixed pedestal anchors the manipulator to the floor and carries the turret bearing that provides the base rotation axis.',
+│ +  },
+│ +  {
+│ +    id: 'ann-elbow',
+│ +    targetNode: 'robot_joint_elbow',
+│ +    label: 'Elbow Actuator',
+│ +    description:
+│ +      'The elbow actuator joins the lower and upper arm segments and drives the second pitch axis, extending or folding the reach of the arm.',
+│ +  },
+│ … omitted 101 diff line(s) across 1 additional file(s)/section(s)
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_03/workspace/src/components/ControlPanel.tsx  0.2s
+│ src/components/ControlPanel.tsx
+│ @@ -1,11 +1,85 @@
+│ -import { resetCamera } from '../debug/sceneStore'
+│ +import { useSyncExternalStore } from 'react'
+│ +import {
+│ +  ANNOTATIONS,
+│ +  COLOR_PRESETS,
+│ +  applyCameraPreset,
+│ +  applyColorPreset,
+│ +  getUiState,
+│ +  resetCamera,
+│ +  selectAnnotation,
+│ +  subscribeUi,
+│ +  toggleAnnotations,
+│ +} from '../debug/sceneStore'
+│
+│  export default function ControlPanel() {
+│ +  const ui = useSyncExternalStore(subscribeUi, getUiState)
+│ +  const selected = ANNOTATIONS.find((a) => a.id === ui.selectedAnnotation)
+│ +
+│    return (
+│      <div className="control-panel">
+│        <button type="button" data-testid="reset-camera-btn" onClick={resetCamera}>
+│          Reset Camera
+│        </button>
+│ +
+│ +      <section className="control-group" aria-label="Camera views">
+│ +        <h2>Camera View</h2>
+│ +        <div className="button-row">
+│ +          <button type="button" data-testid="cam-preset-front" onClick={() => applyCameraPreset('front')}>
+│ +            Front
+│ +          </button>
+│ +          <button type="button" data-testid="cam-preset-side" onClick={() => applyCameraPreset('side')}>
+│ +            Side
+│ +          </button>
+│ +          <button type="button" data-testid="cam-preset-top" onClick={() => applyCameraPreset('top')}>
+│ +            Top
+│ +          </button>
+│ +        </div>
+│ +      </section>
+│ +
+│ +      <section className="control-group" data-testid="color-switcher" aria-label="Coating color">
+│ +        <h2>Coating Finish</h2>
+│ +        <div className="button-row">
+│ +          {COLOR_PRESETS.map((p) => (
+│ +            <button
+│ +              key={p.id}
+│ +              type="button"
+│ +              className={`swatch-btn${ui.colorPreset === p.id ? ' selected' : ''}`}
+│ +              data-testid={`color-preset-${p.id}`}
+│ +              aria-pressed={ui.colorPreset === p.id}
+│ +              title={p.label}
+│ +              onClick={() => applyColorPreset(p.id)}
+│ +            >
+│ +              <span className="swatch" style={{ background: p.hex }} />
+│ +              {p.label}
+│ +            </button>
+│ +          ))}
+│ +        </div>
+│ +      </section>
+│ +
+│ +      <section className="control-group" aria-label="Annotations">
+│ +        <h2>Annotations</h2>
+│ +        <button
+│ +          type="button"
+│ +          data-testid="toggle-annotations-btn"
+│ +          aria-pressed={ui.annotationsVisible}
+│ +          onClick={toggleAnnotations}
+│ +        >
+│ +          {ui.annotationsVisible ? 'Hide Annotations' : 'Show Annotations'}
+│ +        </button>
+│ +      </section>
+│ +
+│ +      {ui.annotationsVisible && selected && (
+│ +        <div className="annotation-detail" data-testid="annotation-detail" role="dialog" aria-label={selected.label}>
+│ +          <div className="annotation-detail-head">
+│ +            <strong>{selected.label}</strong>
+│ +            <button type="button" className="close-btn" aria-label="Close" onClick={() => selectAnnotation(null)}>
+│ +              ×
+│ +            </button>
+│ … omitted 8 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+I'm moving on to the SceneViewer patches now. The control panel is positioned absolutely at
+ the top right, so with stacked content I'll need to give it flex column styling.
+
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx
+│ src/components/SceneViewer.tsx
+│ @@ -1,12 +1,28 @@
+│ -import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ElementRef } from 'react'
+│ +import {
+│ +  Suspense,
+│ +  useCallback,
+│ +  useEffect,
+│ +  useLayoutEffect,
+│ +  useMemo,
+│ +  useRef,
+│ +  useState,
+│ +  useSyncExternalStore,
+│ +  type ElementRef,
+│ +} from 'react'
+│  import { Canvas, useThree } from '@react-three/fiber'
+│ -import { OrbitControls, useGLTF } from '@react-three/drei'
+│ +import { Html, OrbitControls, useGLTF } from '@react-three/drei'
+│  import { Box3, Color, Mesh, PerspectiveCamera, Vector3, type Material } from 'three'
+│  import {
+│ +  ANNOTATIONS,
+│    DEFAULT_CAMERA_POSITION,
+│    DEFAULT_CONTROLS_TARGET,
+│    MODEL_URL,
+│ +  getNodeWorldCenter,
+│ +  getUiState,
+│ +  reapplyColorPreset,
+│    sceneStore,
+│ +  selectAnnotation,
+│ +  subscribeUi,
+│  } from '../debug/sceneStore'
+│
+│  function Model({ onLoaded }: { onLoaded: () => void }) {
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -52,6 +52,7 @@
+│      sceneStore.root = groupRef.current ?? root
+│      sceneStore.loaded = true
+│      sceneStore.error = null
+│ +    reapplyColorPreset()
+│      onLoaded()
+│      return () => {
+│        sceneStore.root = null
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -87,7 +87,20 @@
+│        controls.update()
+│        controls.enableDamping = damping
+│      }
+│ +    sceneStore.setCameraPose = (pos, target) => {
+│ +      const controls = controlsRef.current
+│ +      if (!controls) return
+│ +      const damping = controls.enableDamping
+│ +      controls.enableDamping = false
+│ +      controls.update()
+│ +      camera.position.set(...pos)
+│ +      controls.target.set(...target)
+│ +      camera.lookAt(controls.target)
+│ +      controls.update()
+│ +      controls.enableDamping = damping
+│ +    }
+│      return () => {
+│ +      sceneStore.setCameraPose = null
+│        sceneStore.camera = null
+│        sceneStore.controls = null
+│        sceneStore.resetCamera = null
+🔧 Patch src/components/SceneViewer.tsx
+│ src/components/SceneViewer.tsx
+│ @@ -64,6 +64,44 @@
+│      <group ref={groupRef} position={offset}>
+│        <primitive object={root} />
+│      </group>
+│ +  )
+│ +}
+│ +
+│ +function Hotspots() {
+│ +  const ui = useSyncExternalStore(subscribeUi, getUiState)
+│ +  // Anchors are the world-space centres of the target nodes (model is static).
+│ +  const positions = useMemo(
+│ +    () =>
+│ +      ANNOTATIONS.map((a) => {
+│ +        const c = getNodeWorldCenter(a.targetNode)
+│ +        return c ? ([c.x, c.y, c.z] as [number, number, number]) : null
+│ +      }),
+│ +    [],
+│ +  )
+│ +  if (!ui.annotationsVisible) return null
+│ +  return (
+│ +    <>
+│ +      {ANNOTATIONS.map((a, i) => {
+│ +        const pos = positions[i]
+│ +        if (!pos) return null
+│ +        const active = ui.selectedAnnotation === a.id
+│ +        return (
+│ +          <Html key={a.id} position={pos} center zIndexRange={[3, 0]}>
+│ +            <button
+│ +              type="button"
+│ +              className={`hotspot${active ? ' active' : ''}`}
+│ +              data-testid={`hotspot-${a.id}`}
+│ +              aria-label={a.label}
+│ +              aria-pressed={active}
+│ +              onClick={() => selectAnnotation(active ? null : a.id)}
+│ +            >
+│ +              <span className="hotspot-dot" />
+│ +              <span className="hotspot-label">{a.label}</span>
+│ +            </button>
+│ +          </Html>
+│ +        )
+│ +      })}
+│ +    </>
+│    )
+│  }
+│
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -194,6 +194,7 @@
+│          </mesh>
+│          <Suspense fallback={null}>
+│            <Model onLoaded={handleLoaded} />
+│ +          {loaded && <Hotspots />}
+│          </Suspense>
+│          <Rig />
+│        </Canvas>
+🔧 Patch src/App.css  0.1s
+│ src/App.css
+│ @@ -31,6 +31,128 @@
+│    top: 12px;
+│    right: 12px;
+│    z-index: 5;
+│ +  display: flex;
+│ +  flex-direction: column;
+│ +  align-items: flex-end;
+│ +  gap: 10px;
+│ +  max-width: calc(100% - 24px);
+│ +}
+│ +
+│ +.control-group {
+│ +  padding: 8px 10px;
+│ +  border: 1px solid #e5e7eb;
+│ +  border-radius: 10px;
+│ +  background: rgba(255, 255, 255, 0.92);
+│ +  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+│ +}
+│ +
+│ +.control-group h2 {
+│ +  margin: 0 0 6px;
+│ +  font-size: 11px;
+│ +  font-weight: 600;
+│ +  letter-spacing: 0.06em;
+│ +  text-transform: uppercase;
+│ +  color: #6b7280;
+│ +  text-align: left;
+│ +}
+│ +
+│ +.button-row {
+│ +  display: flex;
+│ +  flex-wrap: wrap;
+│ +  gap: 6px;
+│ +  justify-content: flex-end;
+│ +}
+│ +
+│ +.swatch-btn {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +  font-size: 13px;
+│ +  padding: 6px 10px;
+│ +}
+│ +
+│ +.swatch {
+│ +  width: 14px;
+│ +  height: 14px;
+│ +  border-radius: 50%;
+│ +  border: 1px solid rgba(0, 0, 0, 0.25);
+│ +}
+│ +
+│ +button[aria-pressed='true'],
+│ +.swatch-btn.selected {
+│ +  border-color: #c2410c;
+│ +  box-shadow: 0 0 0 2px rgba(194, 65, 12, 0.25);
+│ +}
+│ +
+│ +.hotspot {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +  padding: 0;
+│ +  border: none;
+│ +  background: transparent;
+│ +  box-shadow: none;
+│ +  white-space: nowrap;
+│ +}
+│ +
+│ +.hotspot:hover {
+│ +  background: transparent;
+│ +}
+│ +
+│ +.hotspot-dot {
+│ +  width: 18px;
+│ +  height: 18px;
+│ +  border-radius: 50%;
+│ +  background: #c2410c;
+│ +  border: 2px solid #fff;
+│ +  box-shadow: 0 0 0 3px rgba(194, 65, 12, 0.35), 0 1px 4px rgba(0, 0, 0, 0.4);
+│ … omitted 50 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+The button element rule sits after my own rules, but class selectors outrank element selectors no
+ matter the order, so my .hotspot and .swatch-btn padding wins and the generic rule doesn't
+ override it. The hotspot list is computed once at mount with an empty dependency array, which
+ is fine since the model root is already set when it loads. Next I'll run the build and do
+ a quick check in the browser.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ npm run build + 1 command  1.6s
+
+────────────────────────────────────────
+☤ Hermes
+Build and lint are clean. Quick runtime check in the browser.
+────────────────────────────────────────
+
+✗ $ (npx vite preview --port 4175 >/dev/null &) + 2 commands [This foreground command appears to start a lo...]
+💻 $ npx vite preview --port 4175
+🌐 Browser Verifying colors, annotations, camera presets  7.8s
+
+────────────────────────────────────────
+The camera sits at 1.9 against a target at 0.3, so the gap is 1.6, comfortably under the 4 
+maximum. I'll take a quick screenshot to make sure the hotspots still look right.
+
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+🌐 Browser Screenshot of default view with hotspots  0.7s
+
+────────────────────────────────────────
+The panel overlaps the model on this narrow stage, around 455px wide. I could move
+ it to the top-left, but I'd rather keep it where it is, so I'm leaning toward gi
+ving it a max-height with overflow set to auto and shortening the swatch labels.
+
+I'm going to cap the panel's height with a max-height and let it scroll, then do a quick pat
+ch, rebuild, and stop the server.
+
+∴ Thought for 1s
+────────────────────────────────────────
+🔧 Routed deferred tool 'process_manage' through 'tool_call'
+
+🔧 Patch src/App.css
+│ src/App.css
+│ @@ -36,6 +36,13 @@
+│    align-items: flex-end;
+│    gap: 10px;
+│    max-width: calc(100% - 24px);
+│ +  max-height: calc(100% - 24px);
+│ +  overflow-y: auto;
+│ +  pointer-events: none;
+│ +}
+│ +
+│ +.control-panel > * {
+│ +  pointer-events: auto;
+│  }
+│
+│  .control-group {
+⚙️ Proc kill proc_b882bec
+💻 $ npm run build | grep -iE "error|built in" + 2 commands  2.2s
+
+────────────────────────────────────────
+☤ Hermes
+All three features are in. npm run build and npm run lint both pass with no errors. I also checked the behaviour in a browser against the production preview.
+
+- Color switcher: data-testid="color-switcher" holds color-preset-orange, color-preset-charcoal and color-preset-sage, with the hex values you specified. In the browser, only robot_turret, robot_arm_lower and robot_arm_upper changed. The other six nodes kept their original colors. getNodeMaterialColor returned the new hex right after each click. The chosen preset is re-applied if the model is reloaded through the retry button.
+- Annotations: toggle-annotations-btn shows and hides the hotspots hotspot-ann-base, hotspot-ann-elbow and hotspot-ann-wrist. They sit at the world-space bounding-box center of their GLB nodes and carry the labels you gave. Clicking one opens annotation-detail with a description of that part, and clicking it again or using × closes it.
+- getActiveAnnotations(): It always returns the three entries { id, targetNode, visible }. visible is false until the toggle is on, then true. I chose to return all three with a flag rather than an empty list when hidden, since the spec was ambiguous.
+- Camera presets: cam-preset-front, cam-preset-side and cam-preset-top move the camera to (0, 0.45, 1.7), (1.7, 0.45, 0) and (0, 1.9, 0.08). All three keep the default orbit target. The reset button and the V0 data-testids and debug functions are unchanged.In the narrow browser window I used, the control panel overlaps part of the model. I made the panel scroll if it gets tall and let clicks pass through its empty areas to the canvas, but I did not re-check the layout after that tweak.
+
+The changes are in src/debug/sceneStore.ts, src/components/ControlPanel.tsx, src/components/SceneViewer.tsx and src/App.css. Nothing is committed.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-2f9842479e43d41bdd719e284689d89fcce94a4bc25e8ed16e42d1b36df8e1d0
+
+Session:        local-2f9842479e43d41bdd719e284689d89fcce94a4bc25e8ed16e42d1b36df8e1d0
+Duration:       2m 6s
+Messages:       42 (1 user, 40 tool calls)

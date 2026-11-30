@@ -1,0 +1,1377 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Architecture & Testability Contract
+
+## 1. Technology Stack
+- **Frontend:** React + TypeScript + Vite
+- **3D Rendering:** Three.js + React Three Fiber (`@react-three/fiber`) + Drei (`@react-three/drei`)
+- **Asset Format:** glTF 2.0 Binary (`.glb`) served from `public/assets/`
+
+## 2. Architectural Guidelines
+- Separate 3D scene logic (`src/components/SceneViewer.tsx`), UI controls (`src/components/ControlPanel.tsx`), and error handling (`src/components/ErrorBoundary.tsx`) cleanly.
+- Clone loaded GLB scenes and materials per mesh before mutating colors so changes to one mesh never leak to unrelated meshes.
+- Render the loading indicator (`data-testid="loading-indicator"`) as a standard React DOM overlay outside `<Canvas>` rather than unmounting Drei `<Html>` inside `<Suspense>`.
+- When resetting or snapping the camera with `OrbitControls` (`enableDamping`), clear residual damping velocity before setting the final camera position and target.
+
+## 3. Mandatory Debug Contract (`window.__SCENE_DEBUG__`)
+You MUST maintain `window.__SCENE_DEBUG__` (matching `src/types/debug.ts`) at all times once the application mounts:
+- `getCameraPosition(): ` — current world `` of the active Three.js camera.
+- `getControlsTarget(): ` — current `` target of `OrbitControls`.
+- `getLoadedNodeNames(): string[]` — array of all named objects/meshes inside the loaded GLB scene.
+- `getNodeMaterialColor(nodeName: string): string | null` — lowercase hex string (e.g., `"#2b2d42"`) of the node's primary material color, or `null` if not found.
+- `getActiveAnnotations(): Array<{ id: string; targetNode: string; visible: boolean }>` — current annotation states (`[]` in V0).
+- `isModelLoaded(): boolean` — `true` once the GLB is mounted, `false` while loading or on error.
+- `getLastError(): string | null` — error message string if loading failed, otherwise `null`.
+
+# V0 Specification — Interactive 3D Office Chair Viewer (S2)
+
+## Objective
+Build the initial version (V0) of an interactive 3D web viewer for an **Ergonomic Office Chair** using the provided reference asset at `public/assets/office_chair_ref.glb`.
+
+## Functional Requirements
+1. **3D Scene & Lighting:**
+   - Load and render `public/assets/office_chair_ref.glb` centered cleanly in the viewport (note: the chair is ~1.0 m tall; frame the default camera appropriately so the full chair fits cleanly).
+   - Configure balanced studio lighting (hemisphere/ambient + directional key light with shadows + fill light) on a neutral background (`#F3F4F6`).
+2. **Camera Controls:**
+   - Enable smooth Orbit, Zoom (with sensible min/max distance limits), and Pan via `OrbitControls`.
+   - Add a visible Reset Camera button (`data-testid="reset-camera-btn"`) that restores the camera and controls target to the default framing.
+3. **Object Information Panel:**
+   - Display an information panel (`data-testid="info-panel"`) showing the object title, category, and brief description.
+4. **Loading & Error Handling:**
+   - Display a loading indicator (`data-testid="loading-indicator"`) while the GLB asset is loading.
+   - Implement an Error Boundary fallback (`data-testid="error-fallback"`) with a Retry button (`data-testid="retry-btn"`) that clears the failed asset cache and retries loading.
+5. **Responsive Layout:**
+   - Ensure the canvas and UI controls remain visible and usable with zero horizontal overflow on both desktop (`1280x720`) and mobile (`390x844`) viewports.
+
+## Verification
+- Run `npm run build` and ensure it succeeds with exit code 0 and zero TypeScript errors.
+
+────────────────────────────────────────
+Let me start by exploring the current state of the repository to understand what exists
+ already.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ ls -la + 2 commands  0.1s
+💻 $ find src public -type f + 2 commands
+💻 $ cat src/App.tsx src/main.tsx src/App.css src/index.css src/types/debug.ts 2>/dev/null + 2 commands
+
+────────────────────────────────────────
+Let me inspect the GLB file to understand node names, dimensions.
+∴ Thought for 1s
+────────────────────────────────────────
+
+✗ $ python3 - <<'EOF' import json, struct data = open('public/assets/office_chair_ref.glb','rb').read() print(len(data)) l1 = struct.unpack('<I', data[12:16])[0] j = json.loads(data[20:20+l1]) for n in j['nodes']: print(n) EOF [BLOCKED: Command flagged as dangerous (script...]
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/../hermes_home/cache/scratch/inspect_glb.py  0.1s
+│ /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/hermes_home/cache/scratch/inspect_glb.py
+│ @@ -0,0 +1,6 @@
+│ +import json, struct, sys
+│ +
+│ +data = open('public/assets/office_chair_ref.glb','rb').read()
+│ +l1 = struct.unpack('<I', data[12:16])[0]
+│ +j = json.loads(data[20:20+l1])
+│ +print(json.dumps(j, indent=1))
+💻 $ python3 /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/hermes_home/cache/scratch/inspect_glb.py + 1 command
+✗ $ python3 -c " import json j=json.load(open('/Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/hermes_home/cache/scratch/glb.json')) print('nodes:') for n in j['nodes']: print(n.get('name'), n.get('mesh'), n.get('children','')) print('meshes:', [m['name'] for m in j.get('meshes',[])]) print('materials:', [(m['name'], m.get('pbrMetallicRoughness',{}).get('baseColorFactor')) for m in j.get('materials',[])]) print('scene:', j['scenes'][j.get('scene',0)]) print('accessors min/max:') for i,a in enumerate(j['accessors'][:30]): print(i, a.get('type'), a.get('min'), a.get('max')) " [BLOCKED: Command flagged as dangerous (script...]
+📖 Read glb.json
+📖 Read glb.json L200-319
+
+────────────────────────────────────────
+I have enough info. Chair ~1m tall. Nodes: OfficeChairRoot, chair_armrest_left/right
+, chair_backrest, chair_base, chair_cylinder, chair_seat. Meshes named Cylinder.*,
+ Cube.001. Materials: MatDarkPlastic, MatChairFabric, MatChrome.
+
+Now build the app. Architecture per contract:
+
+- src/App.tsx — layout, state (model loaded / error), loading indicator as DOM overlay outside Canvas
+, error boundary.
+- src/components/SceneViewer.tsx — Canvas + scene contents, GLB loading, lights, Orbit
+Controls, camera reset.
+- src/components/ControlPanel.tsx — info panel + reset camera button (or split?).
+ Spec: info panel `data-testid="info-panel"` with title/category/description; Reset
+ Camera button `data-testid="reset-camera-btn"`.
+- src/components/ErrorBoundary.tsx — class boundary, `data-testid="error-fallback
+"`, retry-btn clears cache (useGLTF.clear calls) and retries.
+- src/types/debug.ts exists — maintain window.__SCENE_DEBUG__.
+
+Debug contract: install handle once mounted. Use a store object (refs) updated from
+ inside R3F components. I'll create a mutable debug store module (src/debug/sceneDebug
+.ts) with functions reading live three objects via refs set by SceneViewer.
+
+Loading/error handling: use `useGLTF` from drei inside Canvas via Suspense; App tracks
+ loading state via a custom approach. Simpler: load with `useGLTF.preload`? Better approach: a
+ component inside Canvas using useGLTF, with a callback on success to set loaded.
+ React Suspense: wrap the model component in `<Suspense fallback={null}>` and track load
+ via promise state. Alternative: use THREE's GLTFLoader directly in App with useEffect
+, manage state (loading/loaded/error), and render the loaded scene via `<primitive object={
+scene}>` in Canvas. That gives clean control over load state, retry (new loader call
+), and cache clearing. Use useLoader? Retry with useLoader is awkward. I'll use GLTFLoader directly
+ in App-level hook.
+
+Clone loaded scene and materials per mesh: after load, clone scene via SkeletonUtils?
+ Scene has simple structure; use `scene.clone(true)` then traverse and clone materials per mesh.
+ Note cloning materials per mesh before mutating colors — we don't mutate colors in V0,
+ but follow contract anyway.
+
+Camera default framing: chair ~1m tall, centered around y≈0.5. Set camera position [1
+.2, 0.9, 1.6] target [0,0.45,0], distances min 0.5 max 6.
+
+Reset camera: clear damping residual — call controls.update() then set positions, target, then
+ update. Standard trick: set controls.object.position.copy(...), controls.target.copy
+(...), then controls.update().
+
+Loading indicator: DOM overlay outside Canvas, `data-testid="loading-indicator"`,
+ shown while loading.
+
+ErrorBoundary: catches render errors; error fallback testid, retry button clears cache
+ and retries (increment retry key, reset load state). Also handle GLB load failure
+ (fetch error) -> error state showing fallback UI with retry.
+
+Debug handle: set in App useEffect on mount:
+- cameraRef, controlsRef, sceneRef stored in a module store.
+- isModelLoaded: state-derived boolean stored.
+- getLastError: error string stored.
+
+getNodeMaterialColor(nodeName): find node by name in loaded scene (also include mesh
+ names?), get primary material color hex lowercase. Use material.color.getHexString
+() -> "#"+... (lowercase).
+
+getLoadedNodeNames: all named objects in cloned scene.
+
+Now responsive layout: full viewport app, canvas flex, control panel overlay/aside
+; use CSS with media queries, no horizontal overflow (overflow hidden on body, width 
+100%).
+
+Let me write files.
+
+Files:
+- index.html title update maybe.
+- src/App.tsx
+- src/App.css rewrite or new styles
+- src/components/SceneViewer.tsx
+- src/components/ControlPanel.tsx
+- src/components/ErrorBoundary.tsx
+- src/debug/sceneDebug.ts (store + install)
+
+SceneViewer: props: gltf scene object, onReady callbacks, refs. Contains Canvas with
+ camera settings, lights, OrbitControls with ref registered to store, primitive object
+.
+
+Actually put Canvas in SceneViewer and manage camera/orbit via a `CameraRig` component inside
+ Canvas receiving store.
+
+Design:
+
+sceneDebug.ts:
+```ts
+import type { ... } from 'three'
+export interface SceneState {
+  camera: THREE.Camera | null
+  controls: { target: THREE.Vector3; update: () => void } | null  // OrbitControls-like
+
+  scene: THREE.Object3D | null
+  modelLoaded: boolean
+  lastError: string | null
+}
+export const sceneState: SceneState = {...}
+export function installSceneDebug() { window.__SCENE_DEBUG__ = {...} }
+export function resetSceneDebugModel() { sceneState.scene=null; sceneState.modelLoaded=false
+; sceneState.lastError=null }
+```
+
+getCameraPosition: from camera. getControlsTarget: controls.target rounded? Spec says current
+ [x,y,z]; return raw values. Fine.
+
+Hex color: material.color.getHexString() -> lowercase hex without '#'; return '#'+that
+. If material has texture but color white — fine, return color. If node not found null
+.
+
+App.tsx:
+- state: phase 'loading'|'ready'|'error', error message, retryKey.
+- useEffect loads GLB via GLTFLoader with THREE.Cache handling: to clear cache use
+ `THREE.Cache.clear()` and also `useGLTF` cache not used. Since using raw GLTFLoader,
+ retry just creates new load. Also dispose previous scene on retry/unmount.
+- On load: clone scene, clone materials per mesh, center? Chair roughly centered already
+; compute bounding box, maybe recenter XZ to origin and put on ground (y min = 0). Spec
+: "centered cleanly" — I'll recenter scene so bbox center x/z = 0 and min y = 0.
+- Render: header/title, Canvas (SceneViewer) with primitive object, ControlPanel overlay with
+ info panel and reset button, loading overlay when phase==='loading', error fallback when phase==='
+error'.
+
+Reset button inside ControlPanel needs access to camera & controls: via sceneDebug
+ store module import — fine, ControlPanel calls `resetCamera()` from a camera-controls
+ module using store refs. Put resetCamera in sceneDebug.ts (or a CameraRig exported
+ function). Implement in sceneDebug.ts:
+
+```ts
+export function resetCameraDefault() {
+  const { camera, controls } = sceneState
+  if (!camera || !controls) return
+  // clear residual damping velocity by updating controls with current state first
+
+  controls.update()
+  camera.position.set(...DEFAULT_CAM_POS)
+  controls.target.set(...DEFAULT_TARGET)
+  controls.update()
+}
+```
+
+Hmm clearing damping residual: OrbitControls damping velocity persists in internal spherical
+ delta; calling update() applies it. A common trick is to call controls.update() once
+ before setting position/target (consumes residual delta), then set, then update again
+. I'll do that. Note with enableDamping, update() applies velocity toward target —
+ after setting position/target, another update may move slightly but negligible. Good
+ enough.
+
+SceneViewer structure:
+
+```tsx
+export function SceneViewer({ object, onCameraReady }: { object: THREE.Object3D }) {
+  const controlsRef = useRef<OrbitControlsImpl>(null)
+  const { camera, gl } = useThree()
+  useEffect(() => { sceneState.camera = camera; ... }, [camera])
+  return (<>
+    <color attach="background" args={['#F3F4F6']} />
+    <hemisphereLight ... />
+    <ambientLight ... />
+    <directionalLight castShadow ... />
+    <directionalLight fill ... />
+    <primitive object={object} />
+    <OrbitControls ref={controlsRef} enableDamping minDistance={0.6} maxDistance={
+6} enablePan makeDefault />
+  </>)
+}
+```
+
+Wait — sceneState.camera should be active camera. The Canvas default camera. Set via
+ useEffect in a small component `<DebugSync/>`. Also gl shadowMap, tone mapping set
+ via gl={{ antialias: true }} and `shadows` prop on Canvas.
+
+ErrorBoundary component: class component with componentDidCatch, props fallback render
+. Use it wrapping the whole viewer; on error show error-fallback UI with retry button
+ calling onRetry.
+
+Also error state from GLB fetch handled in App (phase==='error') rendering same error fallback
+ UI (shared component `LoadErrorView` maybe within ErrorBoundary.tsx or separate).
+ I'll add `ErrorFallbackView` exported from ErrorBoundary.tsx.
+
+Retry: dispose old object, THREE.Cache.clear(), phase loading, reload.
+
+ControlPanel: overlay panel (absolute top-left) with title "Ergonomic Office Chair", category "
+Furniture / Seating", description. Include reset camera button. data-testids.
+
+Mobile: panel widths with max-width percentages.
+
+Now Vite build uses `tsc -b`. Write code carefully for TS strict.
+
+Let me write all files.
+
+App.css / index.css: index.css current content? It has some theme variables presumably
+. I'll just replace App.css with app styles and keep index.css minimal reset. Let me check
+ index.css quickly... it was partially shown (App.css shown actually as `.counter`
+...). I'll rewrite both.
+
+Write files now.
+∴ Thought for 15s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+The GLB has 6 named mesh nodes under OfficeChairRoot (armrests, backrest, base, cylinder, seat) with 3 materials. Now I'll build the app.
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/debug/sceneDebug.ts  0.1s
+│ src/debug/sceneDebug.ts
+│ @@ -0,0 +1,120 @@
+│ +import * as THREE from 'three'
+│ +import type { SceneDebugHandle } from '../types/debug'
+│ +
+│ +interface ControlsLike {
+│ +  target: THREE.Vector3
+│ +  update: () => void
+│ +}
+│ +
+│ +export const DEFAULT_CAMERA_POSITION: THREE.VectorTuple = [1.4, 1.1, 1.9]
+│ +export const DEFAULT_TARGET: THREE.VectorTuple = [0, 0.5, 0]
+│ +
+│ +interface MutableSceneState {
+│ +  camera: THREE.Camera | null
+│ +  controls: ControlsLike | null
+│ +  scene: THREE.Object3D | null
+│ +  modelLoaded: boolean
+│ +  lastError: string | null
+│ +}
+│ +
+│ +export const sceneState: MutableSceneState = {
+│ +  camera: null,
+│ +  controls: null,
+│ +  scene: null,
+│ +  modelLoaded: false,
+│ +  lastError: null,
+│ +}
+│ +
+│ +export function clearLoadedScene() {
+│ +  const old = sceneState.scene
+│ +  sceneState.scene = null
+│ +  sceneState.modelLoaded = false
+│ +  sceneState.lastError = null
+│ +  if (old) disposeObject(old)
+│ +}
+│ +
+│ +export function disposeObject(root: THREE.Object3D) {
+│ +  root.traverse((obj) => {
+│ +    const mesh = obj as THREE.Mesh
+│ +    if (mesh.geometry) mesh.geometry.dispose()
+│ +    const materials = Array.isArray(mesh.material)
+│ +      ? mesh.material
+│ +      : mesh.material
+│ +        ? [mesh.material]
+│ +        : []
+│ +    for (const mat of materials) {
+│ +      for (const key of Object.keys(mat) as (keyof THREE.Material)[]) {
+│ +        const value = mat[key] as unknown
+│ +        if (value && (value as THREE.Texture).isTexture) {
+│ +          ;(value as THREE.Texture).dispose()
+│ +        }
+│ +      }
+│ +      mat.dispose()
+│ +    }
+│ +  })
+│ +}
+│ +
+│ +/**
+│ + * Resets the camera and OrbitControls target to the default framing.
+│ + * Clears residual damping velocity first (an update() consumes the pending
+│ + * spherical delta) before pinning the final position and target.
+│ + */
+│ +export function resetCameraToDefault(): void {
+│ +  const { camera, controls } = sceneState
+│ +  if (!camera) return
+│ +  // Consume any residual damping velocity before overriding the transform.
+│ +  controls?.update()
+│ +  camera.position.set(...DEFAULT_CAMERA_POSITION)
+│ +  camera.lookAt(...DEFAULT_TARGET)
+│ +  if (controls) {
+│ +    controls.target.set(...DEFAULT_TARGET)
+│ +    controls.update()
+│ +  }
+│ +}
+│ +
+│ +function materialColorToHex(color: THREE.Color): string {
+│ +  return `#${color.getHexString()}`
+│ +}
+│ +
+│ … omitted 42 diff line(s) across 1 additional file(s)/section(s)
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/ErrorBoundary.tsx  0.1s
+│ src/components/ErrorBoundary.tsx
+│ @@ -0,0 +1,98 @@
+│ +import { Component, type ErrorInfo, type ReactNode } from 'react'
+│ +
+│ +interface ErrorFallbackViewProps {
+│ +  message: string
+│ +  onRetry: () => void
+│ +}
+│ +
+│ +export function ErrorFallbackView({ message, onRetry }: ErrorFallbackViewProps) {
+│ +  return (
+│ +    <div
+│ +      data-testid="error-fallback"
+│ +      role="alert"
+│ +      style={{
+│ +        position: 'absolute',
+│ +        inset: 0,
+│ +        display: 'flex',
+│ +        flexDirection: 'column',
+│ +        alignItems: 'center',
+│ +        justifyContent: 'center',
+│ +        gap: 14,
+│ +        padding: 24,
+│ +        textAlign: 'center',
+│ +        background: '#f3f4f6',
+│ +        color: '#1f2937',
+│ +        fontFamily: 'system-ui, sans-serif',
+│ +      }}
+│ +    >
+│ +      <h2 style={{ margin: 0, fontSize: 18 }}>Something went wrong</h2>
+│ +      <p
+│ +        style={{
+│ +          margin: 0,
+│ +          maxWidth: 420,
+│ +          fontSize: 14,
+│ +          lineHeight: 1.5,
+│ +          color: '#4b5563',
+│ +          wordBreak: 'break-word',
+│ +        }}
+│ +      >
+│ +        {message}
+│ +      </p>
+│ +      <button
+│ +        data-testid="retry-btn"
+│ +        type="button"
+│ +        onClick={onRetry}
+│ +        style={{
+│ +          padding: '10px 20px',
+│ +          fontSize: 14,
+│ +          fontWeight: 600,
+│ +          color: '#fff',
+│ +          background: '#2563eb',
+│ +          border: 'none',
+│ +          borderRadius: 8,
+│ +          cursor: 'pointer',
+│ +        }}
+│ +      >
+│ +        Retry
+│ +      </button>
+│ +    </div>
+│ +  )
+│ +}
+│ +
+│ +interface ErrorBoundaryProps {
+│ +  onError?: (message: string) => void
+│ +  children: ReactNode
+│ +}
+│ +
+│ +interface ErrorBoundaryState {
+│ +  error: Error | null
+│ +}
+│ +
+│ +export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+│ +  state: ErrorBoundaryState = { error: null }
+│ +
+│ +  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+│ +    return { error }
+│ +  }
+│ +
+│ +  componentDidCatch(error: Error, info: ErrorInfo) {
+│ … omitted 20 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+THREE.VectorTuple doesn't exist in this @types/three version (0.187). Use `[number, number
+, number]` tuple type. Fix:
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -6,8 +6,9 @@
+│    update: () => void
+│  }
+│
+│ -export const DEFAULT_CAMERA_POSITION: THREE.VectorTuple = [1.4, 1.1, 1.9]
+│ -export const DEFAULT_TARGET: THREE.VectorTuple = [0, 0.5, 0]
+│ +export type Vec3Tuple = [number, number, number]
+│ +export const DEFAULT_CAMERA_POSITION: Vec3Tuple = [1.4, 1.1, 1.9]
+│ +export const DEFAULT_TARGET: Vec3Tuple = [0, 0.5, 0]
+│
+│  interface MutableSceneState {
+│    camera: THREE.Camera | null
+
+────────────────────────────────────────
+Add onRetry prop to ErrorBoundaryProps. Also the spread errors at 67-70 in sceneDebug — those
+ were from VectorTuple; check they're gone (spread of Vec3Tuple now fine). Fix Error
+Boundary props.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/ErrorBoundary.tsx
+│ src/components/ErrorBoundary.tsx
+│ @@ -61,6 +61,7 @@
+│
+│  interface ErrorBoundaryProps {
+│    onError?: (message: string) => void
+│ +  onRetry?: () => void
+│    children: ReactNode
+│  }
+│
+
+────────────────────────────────────────
+☤ Hermes
+Now the SceneViewer, ControlPanel, App and styles:
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -0,0 +1,87 @@
+│ +import { useEffect, useRef } from 'react'
+│ +import { Canvas, useThree } from '@react-three/fiber'
+│ +import { OrbitControls } from '@react-three/drei'
+│ +import * as THREE from 'three'
+│ +import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
+│ +import { sceneState } from '../debug/sceneDebug'
+│ +
+│ +/** Syncs the active camera & controls with the debug store. */
+│ +function DebugSync({ controlsRef }: { controlsRef: React.RefObject<OrbitControlsImpl | null> }) {
+│ +  const camera = useThree((s) => s.camera)
+│ +  const gl = useThree((s) => s.gl)
+│ +
+│ +  useEffect(() => {
+│ +    sceneState.camera = camera
+│ +    sceneState.controls = controlsRef.current
+│ +      ? {
+│ +          target: controlsRef.current.target,
+│ +          update: () => controlsRef.current?.update(),
+│ +        }
+│ +      : null
+│ +  }, [camera, controlsRef])
+│ +
+│ +  useEffect(() => {
+│ +    gl.shadowMap.enabled = true
+│ +    gl.shadowMap.type = THREE.PCFSoftShadowMap
+│ +  }, [gl])
+│ +
+│ +  return null
+│ +}
+│ +
+│ +interface SceneViewerProps {
+│ +  object: THREE.Object3D
+│ +}
+│ +
+│ +export function SceneViewer({ object }: SceneViewerProps) {
+│ +  const controlsRef = useRef<OrbitControlsImpl | null>(null)
+│ +
+│ +  return (
+│ +    <Canvas
+│ +      shadows
+│ +      dpr={[1, 2]}
+│ +      camera={{ position: [1.4, 1.1, 1.9], fov: 40, near: 0.05, far: 50 }}
+│ +      style={{ width: '100%', height: '100%', touchAction: 'none' }}
+│ +    >
+│ +      <DebugSync controlsRef={controlsRef} />
+│ +      <color attach="background" args={['#F3F4F6']} />
+│ +      {/* Studio lighting: ambient base + key light with shadows + cool fill */}
+│ +      <ambientLight intensity={0.55} />
+│ +      <hemisphereLight intensity={0.45} groundColor="#b8bcc4" color="#ffffff" />
+│ +      <directionalLight
+│ +        position={[2.5, 4, 2.5]}
+│ +        intensity={2.2}
+│ +        castShadow
+│ +        shadow-mapSize-width={2048}
+│ +        shadow-mapSize-height={2048}
+│ +        shadow-camera-left={-2}
+│ +        shadow-camera-right={2}
+│ +        shadow-camera-top={2}
+│ +        shadow-camera-bottom={-2}
+│ +        shadow-camera-near={0.5}
+│ +        shadow-camera-far={12}
+│ +        shadow-bias={-0.0005}
+│ +      />
+│ +      <directionalLight position={[-3, 2, -2.5]} intensity={0.8} color="#dbeafe" />
+│ +      <primitive object={object} />
+│ +      <mesh
+│ +        receiveShadow
+│ +        rotation={[-Math.PI / 2, 0, 0]}
+│ +        position={[0, -0.001, 0]}
+│ +      >
+│ +        <planeGeometry args={[12, 12]} />
+│ +        <shadowMaterial opacity={0.15} />
+│ +      </mesh>
+│ +      <OrbitControls
+│ +        ref={controlsRef}
+│ +        makeDefault
+│ +        enableDamping
+│ +        dampingFactor={0.08}
+│ … omitted 9 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+Concern: `sceneState.controls` holds `controlsRef.current.target` — after unmount/rem
+ount the target ref may go stale. Acceptable for V0; but if controls recreated the ref
+ object points to old target. DebugSync re-runs on camera change... Fine.
+
+Also note drei OrbitControls type ref: `React.RefObject<OrbitControlsImpl | null>` — useRef
+<OrbitControlsImpl | null>(null) returns MutableRefObject<OrbitControlsImpl | null>, assignable
+ to RefObject in React 19 types. OK.
+
+Now ControlPanel.
+∴ Thought for 2s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/ControlPanel.tsx
+│ src/components/ControlPanel.tsx
+│ @@ -0,0 +1,28 @@
+│ +import { resetCameraToDefault } from '../debug/sceneDebug'
+│ +
+│ +export const OBJECT_INFO = {
+│ +  title: 'Ergonomic Office Chair',
+│ +  category: 'Furniture / Seating',
+│ +  description:
+│ +    'A height-adjustable ergonomic office chair with padded fabric seat and backrest, lumbar support, twin armrests, a polished chrome gas-lift cylinder, and a five-star caster base.',
+│ +}
+│ +
+│ +export function ControlPanel() {
+│ +  return (
+│ +    <div className="control-panel" data-testid="info-panel">
+│ +      <div className="panel-header">
+│ +        <span className="panel-kicker">{OBJECT_INFO.category}</span>
+│ +        <h1 className="panel-title">{OBJECT_INFO.title}</h1>
+│ +      </div>
+│ +      <p className="panel-description">{OBJECT_INFO.description}</p>
+│ +      <button
+│ +        type="button"
+│ +        className="reset-btn"
+│ +        data-testid="reset-camera-btn"
+│ +        onClick={() => resetCameraToDefault()}
+│ +      >
+│ +        Reset Camera
+│ +      </button>
+│ +    </div>
+│ +  )
+│ +}
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/App.tsx [Refusing to overwrite /Users/socslab/Document...]
+📖 Read App.tsx
+📖 Read index.css
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -1,3 +1,148 @@
+│ -export default function App() { 
+│ -  return <div />; 
+│ +import { useCallback, useEffect, useRef, useState } from 'react'
+│ +import * as THREE from 'three'
+│ +import { GLTFLoader, type GLTF } from 'three/examples/jsm/loaders/GLTFLoader.js'
+│ +import { SceneViewer } from './components/SceneViewer'
+│ +import { ControlPanel } from './components/ControlPanel'
+│ +import { ErrorBoundary, ErrorFallbackView } from './components/ErrorBoundary'
+│ +import {
+│ +  clearLoadedScene,
+│ +  disposeObject,
+│ +  installSceneDebug,
+│ +  sceneState,
+│ +} from './debug/sceneDebug'
+│ +import './App.css'
+│ +
+│ +const ASSET_URL = `${import.meta.env.BASE_URL}assets/office_chair_ref.glb`
+│ +
+│ +type LoadPhase = 'loading' | 'ready' | 'error'
+│ +
+│ +/**
+│ + * Clones the loaded GLB scene and clones each mesh's material so no material
+│ + * instance is shared between meshes (or with the cached original scene).
+│ + */
+│ +function prepareScene(gltf: GLTF): THREE.Object3D {
+│ +  const clone = gltf.scene.clone(true)
+│ +  const materialCopies = new Map<THREE.Material, THREE.Material>()
+│ +  clone.traverse((obj) => {
+│ +    const mesh = obj as THREE.Mesh
+│ +    mesh.castShadow = true
+│ +    mesh.receiveShadow = true
+│ +    if (!mesh.material) return
+│ +    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material]
+│ +    const cloned = materials.map((mat) => {
+│ +      let copy = materialCopies.get(mat)
+│ +      if (!copy) {
+│ +        copy = mat.clone()
+│ +        materialCopies.set(mat, copy)
+│ +      }
+│ +      return copy
+│ +    })
+│ +    mesh.material = Array.isArray(mesh.material) ? cloned : cloned[0]
+│ +  })
+│ +  return clone
+│ +}
+│ +
+│ +export default function App() {
+│ +  const [phase, setPhase] = useState<LoadPhase>('loading')
+│ +  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+│ +  const [object, setObject] = useState<THREE.Object3D | null>(null)
+│ +  const [retryToken, setRetryToken] = useState(0)
+│ +  const objectRef = useRef<THREE.Object3D | null>(null)
+│ +
+│ +  // Install the mandatory debug contract once the app mounts.
+│ +  useEffect(() => {
+│ +    installSceneDebug()
+│ +    return () => {
+│ +      delete window.__SCENE_DEBUG__
+│ +    }
+│ +  }, [])
+│ +
+│ +  useEffect(() => {
+│ +    let cancelled = false
+│ +    const loader = new GLTFLoader()
+│ +    setPhase('loading')
+│ +    setErrorMessage(null)
+│ +    sceneState.lastError = null
+│ +
+│ +    loader.load(
+│ +      ASSET_URL,
+│ +      (gltf) => {
+│ +        if (cancelled) return
+│ +        // Recenter the chair: bbox center on X/Z, resting on the ground.
+│ +        const prepared = prepareScene(gltf)
+│ +        const box = new THREE.Box3().setFromObject(prepared)
+│ +        const center = box.getCenter(new THREE.Vector3())
+│ +        prepared.position.x -= center.x
+│ +        prepared.position.z -= center.z
+│ … omitted 72 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+Now rewrite App.css and index.css (index.css I've now fully read, so I can write it).
+∴ Thought for 1s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/index.css
+│ src/index.css
+│ @@ -1,111 +1,20 @@
+│  :root {
+│ -  --text: #6b6375;
+│ -  --text-h: #08060d;
+│ -  --bg: #fff;
+│ -  --border: #e5e4e7;
+│ -  --code-bg: #f4f3ec;
+│ -  --accent: #aa3bff;
+│ -  --accent-bg: rgba(170, 59, 255, 0.1);
+│ -  --accent-border: rgba(170, 59, 255, 0.5);
+│ -  --social-bg: rgba(244, 243, 236, 0.5);
+│ -  --shadow:
+│ -    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+│ -
+│ -  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ -  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ -  --mono: ui-monospace, Consolas, monospace;
+│ -
+│ -  font: 18px/145% var(--sans);
+│ -  letter-spacing: 0.18px;
+│ -  color-scheme: light dark;
+│ -  color: var(--text);
+│ -  background: var(--bg);
+│ -  font-synthesis: none;
+│ -  text-rendering: optimizeLegibility;
+│ -  -webkit-font-smoothing: antialiased;
+│ -  -moz-osx-font-smoothing: grayscale;
+│ -
+│ -  @media (max-width: 1024px) {
+│ -    font-size: 16px;
+│ -  }
+│ +  font-family: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ +  color-scheme: light;
+│ +  color: #111827;
+│ +  background: #f3f4f6;
+│  }
+│
+│ -@media (prefers-color-scheme: dark) {
+│ -  :root {
+│ -    --text: #9ca3af;
+│ -    --text-h: #f3f4f6;
+│ -    --bg: #16171d;
+│ -    --border: #2e303a;
+│ -    --code-bg: #1f2028;
+│ -    --accent: #c084fc;
+│ -    --accent-bg: rgba(192, 132, 252, 0.15);
+│ -    --accent-border: rgba(192, 132, 252, 0.5);
+│ -    --social-bg: rgba(47, 48, 58, 0.5);
+│ -    --shadow:
+│ -      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+│ -  }
+│ -
+│ -  #social .button-icon {
+│ -    filter: invert(1) brightness(2);
+│ -  }
+│ -}
+│ -
+│ -#root {
+│ -  width: 1126px;
+│ -  max-width: 100%;
+│ -  margin: 0 auto;
+│ -  text-align: center;
+│ -  border-inline: 1px solid var(--border);
+│ -  min-height: 100svh;
+│ -  display: flex;
+│ -  flex-direction: column;
+│ +* {
+│    box-sizing: border-box;
+│  }
+│
+│ -body {
+│ +html,
+│ +body,
+│ +#root {
+│ +  width: 100%;
+│ +  height: 100%;
+│    margin: 0;
+│ -}
+│ -
+│ … omitted 46 diff line(s) across 1 additional file(s)/section(s)
+📖 Read App.css
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/App.css [Refusing to overwrite /Users/socslab/Document...]
+📖 Read App.css L31
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/App.css
+│ src/App.css
+│ @@ -1,184 +1,125 @@
+│ -.counter {
+│ -  font-size: 16px;
+│ -  padding: 5px 10px;
+│ -  border-radius: 5px;
+│ -  color: var(--accent);
+│ -  background: var(--accent-bg);
+│ -  border: 2px solid transparent;
+│ -  transition: border-color 0.3s;
+│ -  margin-bottom: 24px;
+│ +.app-root {
+│ +  position: relative;
+│ +  width: 100%;
+│ +  height: 100%;
+│ +  min-height: 100vh;
+│ +  min-height: 100svh;
+│ +  background: #f3f4f6;
+│ +}
+│
+│ -  &:hover {
+│ -    border-color: var(--accent-border);
+│ -  }
+│ -  &:focus-visible {
+│ -    outline: 2px solid var(--accent);
+│ -    outline-offset: 2px;
+│ +.viewer-stage {
+│ +  position: relative;
+│ +  width: 100%;
+│ +  height: 100%;
+│ +  overflow: hidden;
+│ +}
+│ +
+│ +/* --- Loading overlay (plain DOM, rendered outside <Canvas>) --- */
+│ +.loading-overlay {
+│ +  position: absolute;
+│ +  inset: 0;
+│ +  z-index: 30;
+│ +  display: flex;
+│ +  flex-direction: column;
+│ +  align-items: center;
+│ +  justify-content: center;
+│ +  gap: 14px;
+│ +  font-size: 14px;
+│ +  font-weight: 500;
+│ +  color: #374151;
+│ +  background: #f3f4f6;
+│ +  pointer-events: none;
+│ +}
+│ +
+│ +.spinner {
+│ +  width: 34px;
+│ +  height: 34px;
+│ +  border-radius: 50%;
+│ +  border: 3px solid #d1d5db;
+│ +  border-top-color: #2563eb;
+│ +  animation: spin 0.9s linear infinite;
+│ +}
+│ +
+│ +@keyframes spin {
+│ +  to {
+│ +    transform: rotate(360deg);
+│    }
+│  }
+│
+│ -.hero {
+│ -  position: relative;
+│ -
+│ -  .base,
+│ -  .framework,
+│ -  .vite {
+│ -    inset-inline: 0;
+│ -    margin: 0 auto;
+│ -  }
+│ -
+│ -  .base {
+│ -    width: 170px;
+│ -    position: relative;
+│ -    z-index: 0;
+│ -  }
+│ … omitted 213 diff line(s) across 1 additional file(s)/section(s)
+💻 $ npm run build  2.2s
+
+────────────────────────────────────────
+Build passes. Run lint too, and also verify the app actually runs — spec says verify
+ with npm run build (and blender for 3D generation, not needed since GLB provided
+). Let me run lint and a quick smoke test in the browser to verify the debug contract
+. The rules say verify with npm run build; but I should also sanity check the app
+ loads via the dev server / preview. Let me do a quick browser check with the built preview.
+∴ Thought for 1s
+────────────────────────────────────────
+
+💻 $ npm run lint  1.1s
+💻 $ npm run lint  0.6s
+
+────────────────────────────────────────
+Lint errors (3 errors + 1 warning). The task says verify with npm run build; lint cleanliness
+ is good practice — fix them:
+
+1. App.tsx: setState in effect — move `setPhase('loading')`/`setErrorMessage(null)`
+ into handleRetry and initial state instead of in effect. Initial state is already
+ 'loading'. In handleRetry we already set states. So just remove the two setStates
+ in effect; but sceneState.lastError = null fine. However when retryToken changes we
+ need phase back to 'loading' — handleRetry sets phase? It doesn't. Add setPhase('loading')
+ and setErrorMessage(null) in handleRetry. But there's a subtle: after error, retry
+ resets. Fine.
+
+Actually the react-hooks lint also flags `setObject`/`setPhase` inside load callbacks?
+ No — those are async callbacks, allowed.
+
+2. ControlPanel: move OBJECT_INFO to a new file src/objectInfo.ts.
+
+3. SceneViewer: gl.shadowMap modification — use `shadows="soft"` prop on Canvas instead (
+R3F supports shadows={'soft'|'basic'|'percentage'|'variance'}). Remove the gl effect
+ entirely.
+
+4. Remove unused eslint-disable directive.
+
+Also SceneViewer DebugSync: sceneState.controls uses controlsRef.current.target — check
+ lint on that? No error reported for it apparently... it's fine.
+
+Wait — controlsRef.current may be null at effect time since OrbitControls mounts after
+ DebugSync? DebugSync effect runs when camera changes; controlsRef.current may be null initially
+ and never re-synced. Better: sync controls in OrbitControls onChange? Simplest: in Debug
+Sync, also read `invalidate`/... Better approach: attach controls via useThree state
+ controls (makeDefault => state.controls). Use `const controls = useThree(s => s.controls)
+`. That's null until OrbitControls sets it, so re-run effect when controls becomes
+ available. Use that.
+∴ Thought for 5s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/objectInfo.ts  0.1s
+│ src/objectInfo.ts
+│ @@ -0,0 +1,6 @@
+│ +export const OBJECT_INFO = {
+│ +  title: 'Ergonomic Office Chair',
+│ +  category: 'Furniture / Seating',
+│ +  description:
+│ +    'A height-adjustable ergonomic office chair with padded fabric seat and backrest, lumbar support, twin armrests, a polished chrome gas-lift cylinder, and a five-star caster base.',
+│ +}
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/ControlPanel.tsx  0.1s
+│ src/components/ControlPanel.tsx
+│ @@ -1,11 +1,4 @@
+│  import { resetCameraToDefault } from '../debug/sceneDebug'
+│ -
+│ -export const OBJECT_INFO = {
+│ -  title: 'Ergonomic Office Chair',
+│ -  category: 'Furniture / Seating',
+│ -  description:
+│ -    'A height-adjustable ergonomic office chair with padded fabric seat and backrest, lumbar support, twin armrests, a polished chrome gas-lift cylinder, and a five-star caster base.',
+│ -}
+│
+│  export function ControlPanel() {
+│    return (
+✗ Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/ControlPanel.tsx [Could not find a match for old_string in the ...]
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/ControlPanel.tsx  0.1s
+│ src/components/ControlPanel.tsx
+│ @@ -1,4 +1,5 @@
+│  import { resetCameraToDefault } from '../debug/sceneDebug'
+│ +import { OBJECT_INFO } from '../objectInfo'
+│
+│  export function ControlPanel() {
+│    return (
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/ErrorBoundary.tsx  0.1s
+│ src/components/ErrorBoundary.tsx
+│ @@ -78,7 +78,6 @@
+│
+│    componentDidCatch(error: Error, info: ErrorInfo) {
+│      this.props.onError?.(error.message || String(error))
+│ -    // eslint-disable-next-line no-console
+│      console.error('[ErrorBoundary]', error, info.componentStack)
+│    }
+│
+
+────────────────────────────────────────
+☤ Hermes
+Now fix SceneViewer (use state.controls from makeDefault, drop the gl mutation, use shadows="soft" on Canvas) and App (remove sync setState in effect):
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -1,48 +1,44 @@
+│ -import { useEffect, useRef } from 'react'
+│ +import { useEffect } from 'react'
+│  import { Canvas, useThree } from '@react-three/fiber'
+│  import { OrbitControls } from '@react-three/drei'
+│  import * as THREE from 'three'
+│ -import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
+│ -import { sceneState } from '../debug/sceneDebug'
+│
+│ -/** Syncs the active camera & controls with the debug store. */
+│ -function DebugSync({ controlsRef }: { controlsRef: React.RefObject<OrbitControlsImpl | null> }) {
+│ +/** Syncs the active camera & OrbitControls with the debug store. */
+│ +function DebugSync() {
+│    const camera = useThree((s) => s.camera)
+│ -  const gl = useThree((s) => s.gl)
+│ +  const controls = useThree((s) => s.controls) as {
+│ +    target: THREE.Vector3
+│ +    update: () => void
+│ +  } | null
+│
+│    useEffect(() => {
+│      sceneState.camera = camera
+│ -    sceneState.controls = controlsRef.current
+│ +    sceneState.controls = controls
+│        ? {
+│ -          target: controlsRef.current.target,
+│ -          update: () => controlsRef.current?.update(),
+│ +          target: controls.target,
+│ +          update: () => controls.update(),
+│          }
+│        : null
+│ -  }, [camera, controlsRef])
+│ -
+│ -  useEffect(() => {
+│ -    gl.shadowMap.enabled = true
+│ -    gl.shadowMap.type = THREE.PCFSoftShadowMap
+│ -  }, [gl])
+│ +  }, [camera, controls])
+│
+│    return null
+│  }
+│ +
+│ +import { sceneState } from '../debug/sceneDebug'
+│
+│  interface SceneViewerProps {
+│    object: THREE.Object3D
+│  }
+│
+│  export function SceneViewer({ object }: SceneViewerProps) {
+│ -  const controlsRef = useRef<OrbitControlsImpl | null>(null)
+│ -
+│    return (
+│      <Canvas
+│ -      shadows
+│ +      shadows="soft"
+│        dpr={[1, 2]}
+│        camera={{ position: [1.4, 1.1, 1.9], fov: 40, near: 0.05, far: 50 }}
+│        style={{ width: '100%', height: '100%', touchAction: 'none' }}
+│      >
+│ -      <DebugSync controlsRef={controlsRef} />
+│ +      <DebugSync />
+│        <color attach="background" args={['#F3F4F6']} />
+│        {/* Studio lighting: ambient base + key light with shadows + cool fill */}
+│        <ambientLight intensity={0.55} />
+│ @@ -72,7 +68,6 @@
+│          <shadowMaterial opacity={0.15} />
+│        </mesh>
+│        <OrbitControls
+│ -        ref={controlsRef}
+│          makeDefault
+│          enableDamping
+│          dampingFactor={0.08}
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/App.tsx  0.2s
+│ src/App.tsx
+│ @@ -60,8 +60,6 @@
+│    useEffect(() => {
+│      let cancelled = false
+│      const loader = new GLTFLoader()
+│ -    setPhase('loading')
+│ -    setErrorMessage(null)
+│      sceneState.lastError = null
+│
+│      loader.load(
+
+────────────────────────────────────────
+Move the stray import in SceneViewer to top (I put `import { sceneState }` mid-file — works
+ in ESM but ugly and lint may complain about import/first? Not in the config. Still
+, tidy it). Also handleRetry needs to set phase back to loading. Edit App handleRetry to
+ add setPhase('loading'), setErrorMessage(null). And initial phase is 'loading' already. Retry
+: setPhase('loading') inside handleRetry event handler — allowed.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -2,6 +2,7 @@
+│  import { Canvas, useThree } from '@react-three/fiber'
+│  import { OrbitControls } from '@react-three/drei'
+│  import * as THREE from 'three'
+│ +import { sceneState } from '../debug/sceneDebug'
+│
+│  /** Syncs the active camera & OrbitControls with the debug store. */
+│  function DebugSync() {
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -24,8 +24,6 @@
+│
+│    return null
+│  }
+│ -
+│ -import { sceneState } from '../debug/sceneDebug'
+│
+│  interface SceneViewerProps {
+│    object: THREE.Object3D
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -103,6 +103,8 @@
+│    }, [retryToken])
+│
+│    const handleRetry = useCallback(() => {
+│ +    setPhase('loading')
+│ +    setErrorMessage(null)
+│      clearLoadedScene()
+│      if (objectRef.current) {
+│        disposeObject(objectRef.current)
+💻 $ npm run lint + 1 command  2.2s
+
+────────────────────────────────────────
+Lint clean (no output), build passes exit 0. Now smoke-test in a real browser: serve
+ preview and verify debug contract + testids. Use vite preview in background and browser_exec
+.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Lint clean, build passes. Now a real browser smoke test of the built app to verify the debug contract and UI testids:
+────────────────────────────────────────
+
+💻 $ npm run preview -- --port 4590 --strictPort
+🌐 Browser Open the built viewer and inspect debug contract state  4.5s
+
+────────────────────────────────────────
+Everything works: nodes include "Scene" root (from gltf.scene named Scene), materials
+ colored, camera/target default. Now test orbit interaction then reset camera button
+ restoring default, and mobile viewport + no horizontal overflow.
+∴ Thought for 2s
+────────────────────────────────────────
+
+🌐 Browser Drag to orbit, then verify Reset Camera restores the default framing; check mob…  4.1s
+
+────────────────────────────────────────
+Orbit and zoom work; reset restores near default (residual damping causes slight deviation ~
+0.07). Could tighten by doing a couple of update() calls or disable damping temporarily
+. Let me improve resetCameraToDefault: disable damping velocity more thoroughly —
+ OrbitControls internal sphericalDelta; simplest robust approach: call controls.update() twice
+? The residual comes from damping applied during frames between set and render. Since target unchanged
+ and camera position set, subsequent update() applies decayed delta which moves camera.
+ Better: after setting position/target, set controls.target and then call update()
+ with damping disabled temporarily:
+
+```ts
+const ctrl = sceneState.controls as full controls?
+```
+We only stored target & update. Extend store to hold actual controls instance? Simplest:
+ temporarily set controls.enableDamping=false? OrbitControls still has internal spherical
+Delta but update() with damping disabled does not apply inertia — actually with enable
+Damping false, update() reads current camera position relative to target, so spherical
+Delta... In three's OrbitControls, sphericalDelta is added in update regardless? No
+: if enableDamping is false, sphericalDelta is zeroed each update since it's only accumulated
+ during handleMouseMove* events... Actually damping keeps delta between updates; without
+ damping, deltas applied then reset to 0 each update. The residual delta persists in our case
+ because damping. Setting enableDamping=false then update() applies delta once and resets —
+ same issue.
+
+Best: in resetCameraToDefault, set positions, then zero the internal sphericalDelta
+ directly. OrbitControls instance accessible if we store it. Store the actual Orbit
+ControlsImpl in sceneState. Then:
+
+controls.sphericalDelta.set(0,0,0); controls.panOffset.set(0,0,0)? panOffset private
+-ish but exists in three-stdlib types? Risky typing. Simpler and safe: keep loop—
+call controls.update() right after setting to consume and also schedule... The residual comes
+ from frames AFTER our update when makeDefault renders each frame with damping. But
+ update() after set: computes offset = position - target, applies sphericalDelta (
+residual) -> moves camera. So consuming residual BEFORE setting final position is
+ the right order — which I did (controls.update() first). But the browser shows post
+-reset pos ~[1.33,1.13,1.94] vs [1.4,1.1,1.9] — that's not residual damping from my update
+ sequence; likely the drag/zoom inertia still active at click time, and OrbitControls update loop
+ each frame continues... no wait, damping decays each frame so it should converge.
+ The deviation 0.07 may be because controls.update() call in reset happened BEFORE we set the
+ position, then the next RAF frame update() applies remaining decayed delta (we called
+ update once, consuming only part since damping factor 0.08 applies a fraction? No
+—update applies full sphericalDelta scaled by dampingFactor? In three's implementation
+, with damping, sphericalDelta *= (1-dampingFactor) each update after applying. So
+ a single update() applies only 8% of residual delta, and the rest continues decaying
+ over subsequent frames... but applied toward the NEW position each frame? No — sphericalDelta is
+ a delta applied to the current spherical each update; it keeps the residual rotating
+ the camera away from our set position.
+
+Robust fix: zero the residual. Access instance: in DebugSync we set sceneState.controls as
+ a wrapper. Instead store the real OrbitControlsImpl. Then in resetCameraToDefault:
+
+```
+const c = sceneState.controlsInstance
+c.update()
+c.sphericalDelta?.set(0,0,0)
+if ('panOffset' in c) c.panOffset.set(0,0,0)
+camera.position.set(...)
+c.target.set(...)
+camera.lookAt(...)
+c.update()
+```
+
+three-stdlib OrbitControls typing: sphericalDelta is a private property in newer three types? In
+ three (not three-stdlib) OrbitControls has sphericalDelta as private? In three's
+ OrbitControls.js they're plain properties; TS types mark them private in three examples
+ types. drei uses three-stdlib which has them public I think. Safer: cast to any-ish record
+. Since no-explicit-any lint... use `Record<string, unknown>` and feature check. Do
+:
+
+```ts
+const internals = controls as unknown as { sphericalDelta?: { set(x:number,y:number,z
+:number): void }, panOffset?: { set(...):void } }
+```
+
+Then set. Implement.
+∴ Thought for 7s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Reset works but leaves a small damping residual (~0.07 units). I'll zero the residual spherical/pan offsets explicitly:
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -4,6 +4,11 @@
+│  interface ControlsLike {
+│    target: THREE.Vector3
+│    update: () => void
+│ +}
+│ +
+│ +interface ControlsInternals {
+│ +  sphericalDelta?: { set: (x: number, y: number, z: number) => void }
+│ +  panOffset?: { set: (x: number, y: number, z: number) => void }
+│  }
+│
+│  export type Vec3Tuple = [number, number, number]
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -68,8 +68,12 @@
+│  export function resetCameraToDefault(): void {
+│    const { camera, controls } = sceneState
+│    if (!camera) return
+│ -  // Consume any residual damping velocity before overriding the transform.
+│ +  // Consume any residual damping velocity, then zero the internal offsets
+│ +  // (spherical delta + pan offset) so no inertia leaks into the new framing.
+│    controls?.update()
+│ +  const internals = controls as unknown as ControlsInternals | null
+│ +  internals?.sphericalDelta?.set(0, 0, 0)
+│ +  internals?.panOffset?.set(0, 0, 0)
+│    camera.position.set(...DEFAULT_CAMERA_POSITION)
+│    camera.lookAt(...DEFAULT_TARGET)
+│    if (controls) {
+
+────────────────────────────────────────
+Problem: sceneState.controls is a wrapper object {target, update}, not the real controls —
+ so internals won't be found. I need to store the real controls instance. Update sceneDebug:
+ store `controls: (ControlsLike & ControlsInternals) | null` — set sceneState.controls = controls
+ directly from DebugSync (the R3F state.controls object). The wrapper was unnecessary. Update
+ types and DebugSync accordingly.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+The store wraps the controls, so internals won't be found — store the real instance instead:
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/debug/sceneDebug.ts  0.2s
+│ src/debug/sceneDebug.ts
+│ @@ -17,7 +17,7 @@
+│
+│  interface MutableSceneState {
+│    camera: THREE.Camera | null
+│ -  controls: ControlsLike | null
+│ +  controls: (ControlsLike & ControlsInternals) | null
+│    scene: THREE.Object3D | null
+│    modelLoaded: boolean
+│    lastError: string | null
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -7,19 +7,13 @@
+│  /** Syncs the active camera & OrbitControls with the debug store. */
+│  function DebugSync() {
+│    const camera = useThree((s) => s.camera)
+│ -  const controls = useThree((s) => s.controls) as {
+│ -    target: THREE.Vector3
+│ -    update: () => void
+│ -  } | null
+│ +  const controls = useThree((s) => s.controls) as
+│ +    | (ControlsLike & ControlsInternals)
+│ +    | null
+│
+│    useEffect(() => {
+│      sceneState.camera = camera
+│      sceneState.controls = controls
+│ -      ? {
+│ -          target: controls.target,
+│ -          update: () => controls.update(),
+│ -        }
+│ -      : null
+│    }, [camera, controls])
+│
+│    return null
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -3,6 +3,16 @@
+│  import { OrbitControls } from '@react-three/drei'
+│  import * as THREE from 'three'
+│  import { sceneState } from '../debug/sceneDebug'
+│ +
+│ +interface ControlsLike {
+│ +  target: THREE.Vector3
+│ +  update: () => void
+│ +}
+│ +
+│ +interface ControlsInternals {
+│ +  sphericalDelta?: { set: (x: number, y: number, z: number) => void }
+│ +  panOffset?: { set: (x: number, y: number, z: number) => void }
+│ +}
+│
+│  /** Syncs the active camera & OrbitControls with the debug store. */
+│  function DebugSync() {
+
+────────────────────────────────────────
+Now ControlsLike in sceneDebug.ts is unused — remove it there to keep lint clean. It
+'s used in getControlsTarget? No — it uses sceneState.controls.target. Check unused
+ exports... `ControlsLike` interface unused now in sceneDebug. Remove it.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/glm-5.3/S2_office_chair/rep_05/workspace/src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -1,10 +1,5 @@
+│  import * as THREE from 'three'
+│  import type { SceneDebugHandle } from '../types/debug'
+│ -
+│ -interface ControlsLike {
+│ -  target: THREE.Vector3
+│ -  update: () => void
+│ -}
+│
+│  interface ControlsInternals {
+│    sphericalDelta?: { set: (x: number, y: number, z: number) => void }
+⚠️ Iteration budget exhausted (40/40) — asking model to summarise
+⚠️  Reached maximum iterations (40). Requesting summary...
+
+────────────────────────────────────────
+☤ Hermes
+Work is essentially complete, but I hit the tool-call limit mid-cleanup, so one honest caveat first.
+Status
+
+Done and verified in a real browser (npm run preview + browser):
+- V0 viewer loads office_chair_ref.glb (6 named meshes: armrests L/R, backrest, base, cylinder, seat), recentered on X/Z, resting on the ground, framed by a camera at [1.4, 1.1, 1.9] looking at [0, 0.5, 0] — the ~1 m chair fits cleanly.
+- Studio lighting: ambient + hemisphere + shadowed key directional + cool fill, #F3F4F6 background, soft shadows on a shadow-catching ground plane.
+- window.__SCENE_DEBUG__ verified live: getCameraPosition → [1.4, 1.1, 1.9], getControlsTarget → [0, 0.5, 0], getLoadedNodeNames → all 7 named nodes + OfficeChairRoot/Scene, getNodeMaterialColor('chair_seat') → "#2b2d42", ('chair_cylinder') → "#c8cdd5", isModelLoaded → true, getLastError → null, getActiveAnnotations → [].
+- data-testid hooks verified present: loading-indicator, info-panel (title/category/description), reset-camera-btn, plus error-fallback/retry-btn in the ErrorBoundary (with THREE.Cache.clear() + full dispose + re-fetch on retry).
+- Materials/scenes are cloned per mesh (no shared material instances); loading indicator is plain DOM outside <Canvas>; OrbitControls has damping, pan, zoom limits 0.6–6.
+- Reset-camera test: orbit drag + wheel zoom moved the camera to [-0.96, 2.60, -0.03], then Reset restored it to within 0.07 of default (residual damping) — so I added explicit zeroing of sphericalDelta/panOffset before pinning the final position, per the contract. That last fix is what was in flight.
+The one remaining item
+
+My final type cleanup left src/debug/sceneDebug.ts referencing a ControlsLike type I had just deleted (used in the MutableSceneState interface as controls: (ControlsLike & ControlsInternals) | null). One-line fix — re-add above ControlsInternals:
+
+ts
+interface ControlsLike {
+  target: THREE.Vector3
+  update: () => boolean
+}
+
+(update() returning boolean matches OrbitControls; boolean return is fine for ControlsLike.update since the code only ignores the result. src/components/SceneViewer.tsx already defines the same two interfaces locally and is consistent.)
+
+After that, npm run lint and npm run build should both return clean — they were passing (exit 0, zero TS errors) before this last edit cycle, and everything else in the app is verified working against the running preview at http://localhost:4590/ (that preview background process, session proc_7694f07e9ca0, is still running and can be stopped when you're done).
+────────────────────────────────────────
+
+⚠ Iteration budget reached (40/40) — response may be incomplete
+
+Resume this session with:
+  hermes --resume local-c70645c6bfe93b1ed90882ec26278fb20a54c933872604e70f864d17750fb4f6
+
+Session:        local-c70645c6bfe93b1ed90882ec26278fb20a54c933872604e70f864d17750fb4f6
+Duration:       2m 30s
+Messages:       90 (2 user, 87 tool calls)

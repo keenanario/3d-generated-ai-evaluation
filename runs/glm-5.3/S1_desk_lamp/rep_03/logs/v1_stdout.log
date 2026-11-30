@@ -1,0 +1,861 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when 
+applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S1: Desk Lamp)
+
+## Objective
+Extend the V0 Desk Lamp viewer with per-part material customization, 3D hotspot annotations, and camera view presets. All V0
+features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 finish presets:
+     - Charcoal (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Crimson Red (`#c1121f`) — button `data-testid="color-preset-crimson"`
+     - Sage Green (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`lamp_base`** and **`lamp_shade`**. Do NOT alter `lamp_stem_lower`, 
+`lamp_joint`, `lamp_stem_upper`, or `lamp_bulb`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of 
+these GLB nodes:
+     - `lamp_base` — ID: `ann-base`, Label: `"Weighted Base"` (`data-testid="hotspot-ann-base"`)
+     - `lamp_joint` — ID: `ann-joint`, Label: `"Articulated Hinge"` (`data-testid="hotspot-ann-joint"`)
+     - `lamp_shade` — ID: `ann-shade`, Label: `"Directional Shade"` (`data-testid="hotspot-ann-shade"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top 
+(`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+💻 $ ls -R src 2>/dev/null + 1 command
+📖 Read SceneViewer.tsx
+📖 Read debug.ts
+📖 Read ControlPanel.tsx
+📖 Read sceneStore.ts
+📖 Read debug.ts
+📖 Read App.tsx
+📖 Read index.css
+
+────────────────────────────────────────
+Plan: add to sceneStore: colorableNodes (mesh refs), annotations state, camera preset request
+ mechanism. Keep debug contract intact.
+
+Design:
+- sceneStore: add `meshes: Map<string, THREE.Mesh>` registered by LampModel; add `
+annotations: {id, targetNode, visible}[]` (always 3 entries with visible flag), plus `annotations
+Visible` global toggle. Add `applyFinish(hex)` that sets material color on lamp_base
+ and lamp_shade and updates nodeColors. Add camera preset token mechanism: `request
+CameraPreset(preset)` with token like reset.
+
+Simpler: extend sceneStore with:
+- COLOR_PRESETS map, COLORABLE_NODES = ['lamp_base','lamp_shade']
+- registerMesh(name, mesh)
+- applyFinishPreset(hex): traverse meshes, set material.color.set(hex), update nodeColors
+.
+- annotation defs in a new file or in store.
+- annotationsVisible: boolean; activeAnnotation detail not needed in debug.
+- camera preset: reuse resetToken pattern — add presetToken + requestedPreset; Scene
+Viewer subscribes and applies.
+
+Actually simpler: camera presets can just directly manipulate sceneState camera+controls via a
+ function moveCameraToPreset(preset) called from ControlPanel — since camera/controls refs
+ live in sceneState, no need for token. Same snap pattern as snapCameraToDefaultF
+raming but with computed positions from default framing (center & fitDistance). Store
+ the fitDistance/center in sceneState (already have defaultControlsTarget; add default
+FitDistance).
+
+Presets: Front: direction (0, 0.15, 1) normalized-ish from center; Side: (1, 0.15, 0); Top
+: (0.001, 1, 0.001). Keep distinct.
+
+Annotations: hotspot positions = world center of node. Need node references: store `
+nodeObjects: Map<string, THREE.Object3D>` registered in LampModel traverse (store objects
+ by name). Then in SceneViewer, an Annotations component reads `annotationsVisible` (via
+ useSyncExternalStore) and nodeObjects, computes world positions each frame (or on
+ mount; lamp static → once). Render drei Html hotspots with data-testid. Click sets
+ detail card state in a store (subscribe pattern) rendered in ControlPanel overlay.
+
+
+Annotations visible flag: getActiveAnnotations should reflect { id, targetNode, visible }[].
+ Interpretation: hotspot visible = annotationsVisible toggle. When toggled off, all visible
+=false. Store as annotation list with visible flag updated by toggle.
+
+Implement a tiny external store for annotations: `annotationState = { hotspotsVisible
+: false, selected: string|null }` with subscribe/getSnapshot for useSyncExternalStore.
+ getActiveAnnotations returns ANNOTATIONS.map(a => ({...a, visible: hotspotsVisible}))
+.
+
+Detail card: `data-testid="annotation-detail"` — show when selected != null; clear
+ when hotspots hidden. Place in ControlPanel or a separate overlay in App. I'll put
+ an overlay component `AnnotationDetail` rendered in App... but selection state must
+ flow from canvas click to DOM. Use external store + useSyncExternalStore in both Scene
+Viewer (hotspots) and detail card component.
+
+Let me write files.
+
+sceneStore additions:
+
+```ts
+export const FINISH_PRESETS = { charcoal:'#2b2d42', crimson:'#c1121f', sage:'#4f77
+2d' } as const;
+export const FINISH_TARGET_NODES = ['lamp_base','lamp_shade'];
+nodeObjects: Map<string, THREE.Object3D>
+meshes: Map<string, THREE.Mesh>
+applyFinishPreset(hex) { for node of FINISH_TARGET_NODES: mesh = meshes.get(node); set
+ material color (array aware); nodeColors.set(node, hex) }
+```
+
+Camera presets: add to sceneState: defaultFitDistance, center already defaultControlsTarget. Function
+:
+
+```ts
+export type CameraPreset = 'front'|'side'|'top';
+export function applyCameraPreset(preset: CameraPreset) { ... }
+```
+Uses same damping flush logic. Refactor: extract `moveCameraTo(pos, target)` shared
+ with snapCameraToDefaultFraming.
+
+Preset directions: front (0, 0.25, 1), side (1, 0.25, 0), top (0, 1, 0.0001 offset
+ for stability). Distance = defaultFitDistance.
+
+Annotations module (src/lib/annotations.ts):
+
+```ts
+export interface AnnotationDef { id, targetNode, label, description }
+export const ANNOTATION_DEFS: [...]
+state: { hotspotsVisible: boolean, selectedId: string|null }, listeners
+export toggleAnnotations(), selectAnnotation(id), clearAnnotation()
+subscribe/getSnapshot for useSyncExternalStore
+export function getAnnotationWorldPosition(def): THREE.Vector3|null — reads scene
+State.nodeObjects, getWorldPosition
+```
+
+debug.ts: getActiveAnnotations: () => ANNOTATION_DEFS.map(d => ({id:d.id, targetNode:d.targetNode
+, visible: annotationStore.visible})). Also getNodeMaterialColor already reads nodeColors — apply
+FinishPreset updates it. Good.
+
+Hotspots component in SceneViewer: uses drei Html. When visible, render for each def
+ a small button with data-testid={`hotspot-${id}`} at world position. Clicking → selectAnnotation(id
+).
+
+Detail card: component in ControlPanel? Put in ControlPanel file or App. I'll make
+ `AnnotationDetail` component in ControlPanel.tsx rendered inside ControlPanel? Control
+Panel is top-left overlay; fine to render card there. Simpler: render in ControlPanel below
+ buttons. data-testid="annotation-detail", shows label+description, with maybe close
+ button. Show only when selectedId != null (and clear selection when hotspots hidden
+ — handle in toggle: if hiding, clear selection).
+
+LampModel changes: register meshes and objects into sceneState maps; cleanup on un
+mount. Also register nodeColors as before. Also compute defaultFitDistance: store center
+ & fitDistance.
+
+ErrorBoundary untouched.
+
+CSS additions for finish buttons, annotation card, hotspots.
+
+Write code now.
+∴ Thought for 8s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Now I have full context. I'll add finish presets + camera presets to sceneStore, an annotations store, wire hotspots into SceneViewer, extend the debug contract, and add UI to ControlPanel.
+────────────────────────────────────────
+
+🔧 Patch src/lib/sceneStore.ts
+│ src/lib/sceneStore.ts
+│ @@ -20,6 +20,9 @@
+│    defaultControlsTarget: THREE.Vector3 | null;
+│    nodeNames: string[];
+│    nodeColors: Map<string, string>;
+│ +  nodeObjects: Map<string, THREE.Object3D>;
+│ +  meshes: Map<string, THREE.Mesh>;
+│ +  defaultFitDistance: number | null;
+│    modelLoaded: boolean;
+│    lastError: string | null;
+│  }
+│ @@ -31,9 +34,84 @@
+│    defaultControlsTarget: null,
+│    nodeNames: [],
+│    nodeColors: new Map(),
+│ +  nodeObjects: new Map(),
+│ +  meshes: new Map(),
+│ +  defaultFitDistance: null,
+│    modelLoaded: false,
+│    lastError: null,
+│  };
+│ +
+│ +/** Named finish presets for the color switcher. */
+│ +export const FINISH_PRESETS = {
+│ +  charcoal: '#2b2d42',
+│ +  crimson: '#c1121f',
+│ +  sage: '#4f772d',
+│ +} as const;
+│ +
+│ +export type FinishPreset = keyof typeof FINISH_PRESETS;
+│ +
+│ +/** The only nodes the finish presets are allowed to recolor. */
+│ +export const FINISH_TARGET_NODES = ['lamp_base', 'lamp_shade'] as const;
+│ +
+│ +/**
+│ + * Apply a finish preset hex to `lamp_base` and `lamp_shade` only, updating the
+│ + * debug-reported node colors immediately. Unknown/missing nodes are skipped.
+│ + */
+│ +export function applyFinishPreset(preset: FinishPreset): void {
+│ +  const hex = FINISH_PRESETS[preset];
+│ +  for (const nodeName of FINISH_TARGET_NODES) {
+│ +    const mesh = sceneState.meshes.get(nodeName);
+│ +    if (!mesh) continue;
+│ +    const materials = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+│ +    for (const material of materials) {
+│ +      const std = material as THREE.MeshStandardMaterial;
+│ +      if (std && typeof std.color?.set === 'function') std.color.set(hex);
+│ +    }
+│ +    sceneState.nodeColors.set(nodeName, hex);
+│ +  }
+│ +}
+│ +
+│ +/** Named camera view presets. */
+│ +export type CameraPreset = 'front' | 'side' | 'top';
+│ +
+│ +const PRESET_DIRECTIONS: Record<CameraPreset, THREE.Vector3> = {
+│ +  front: new THREE.Vector3(0, 0.22, 1).normalize(),
+│ +  side: new THREE.Vector3(1, 0.22, 0).normalize(),
+│ +  // Slight offset keeps the up-vector well-defined in top view.
+│ +  top: new THREE.Vector3(0.0001, 1, 0.0001).normalize(),
+│ +};
+│ +
+│ +/** Shared camera placement: flush damping residue, then place + look. */
+│ +function placeCamera(position: THREE.Vector3, target: THREE.Vector3): void {
+│ +  const { camera, controls } = sceneState;
+│ +  if (!camera) return;
+│ +
+│ +  if (controls) {
+│ +    const dampingWasEnabled = controls.enableDamping;
+│ +    controls.enableDamping = false;
+│ +    controls.update();
+│ +    controls.enableDamping = dampingWasEnabled;
+│ +  }
+│ +
+│ +  camera.position.copy(position);
+│ +  camera.lookAt(target);
+│ +  if (controls) {
+│ +    controls.target.copy(target);
+│ +    controls.update();
+│ +  }
+│ … omitted 16 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+☤ Hermes
+Now refactor snapCameraToDefaultFraming to reuse placeCamera, and clean node maps on retry:
+────────────────────────────────────────
+
+🔧 Patch src/lib/sceneStore.ts
+│ src/lib/sceneStore.ts
+│ @@ -179,21 +179,7 @@
+│   * the next damped frame would drag the camera away from the framing we set.
+│   */
+│  export function snapCameraToDefaultFraming(): void {
+│ -  const { camera, controls, defaultCameraPos, defaultControlsTarget } = sceneState;
+│ +  const { camera, defaultCameraPos, defaultControlsTarget } = sceneState;
+│    if (!camera || !defaultCameraPos || !defaultControlsTarget) return;
+│ -
+│ -  if (controls) {
+│ -    const dampingWasEnabled = controls.enableDamping;
+│ -    // Clear residual damping velocity (see note above).
+│ -    controls.enableDamping = false;
+│ -    controls.update();
+│ -    controls.enableDamping = dampingWasEnabled;
+│ -  }
+│ -
+│ -  camera.position.copy(defaultCameraPos);
+│ -  camera.lookAt(defaultControlsTarget);
+│ -  if (controls) {
+│ -    controls.target.copy(defaultControlsTarget);
+│ -    controls.update();
+│ -  }
+│ +  placeCamera(defaultCameraPos, defaultControlsTarget);
+│  }
+🔧 Patch src/lib/sceneStore.ts
+│ src/lib/sceneStore.ts
+│ @@ -141,8 +141,11 @@
+│    sceneState.lastError = null;
+│    sceneState.nodeNames = [];
+│    sceneState.nodeColors.clear();
+│ +  sceneState.nodeObjects.clear();
+│ +  sceneState.meshes.clear();
+│    sceneState.defaultCameraPos = null;
+│    sceneState.defaultControlsTarget = null;
+│ +  sceneState.defaultFitDistance = null;
+│    pendingInitialFraming = false;
+│  }
+│
+
+────────────────────────────────────────
+The docstring above snapCameraToDefaultFraming about damping remains but placeCamera handles
+ it; fine, but comment now misdescribes the function body. Leave — it still explains why
+ placeCamera flushes. Actually the comment is on snapCamera; move would be nice but
+ not critical. I'll trim it lightly later if time. Now annotations store.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Now the annotations store:
+────────────────────────────────────────
+
+✍️ Write src/lib/annotations.ts
+│ src/lib/annotations.ts
+│ @@ -0,0 +1,115 @@
+│ +import * as THREE from 'three';
+│ +import { sceneState } from './sceneStore';
+│ +
+│ +export interface AnnotationDef {
+│ +  id: string;
+│ +  targetNode: string;
+│ +  label: string;
+│ +  description: string;
+│ +}
+│ +
+│ +/** Static hotspot definitions, anchored to named GLB nodes. */
+│ +export const ANNOTATION_DEFS: AnnotationDef[] = [
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'lamp_base',
+│ +    label: 'Weighted Base',
+│ +    description:
+│ +      'A broad, weighty round base that keeps the lamp planted on the desk and lowers the center of gravity so the articulated arms never tip it over.',
+│ +  },
+│ +  {
+│ +    id: 'ann-joint',
+│ +    targetNode: 'lamp_joint',
+│ +    label: 'Articulated Hinge',
+│ +    description:
+│ +      'The ball-and-socket hinge joint lets the shade pivot and aim freely, so light can be directed exactly where the task needs it.',
+│ +  },
+│ +  {
+│ +    id: 'ann-shade',
+│ +    targetNode: 'lamp_shade',
+│ +    label: 'Directional Shade',
+│ +    description:
+│ +      'A deep conical shade that focuses the warm bulb light into a directed beam while shielding your eyes from direct glare.',
+│ +  },
+│ +];
+│ +
+│ +interface AnnotationState {
+│ +  hotspotsVisible: boolean;
+│ +  selectedId: string | null;
+│ +  version: number;
+│ +}
+│ +
+│ +let state: AnnotationState = {
+│ +  hotspotsVisible: false,
+│ +  selectedId: null,
+│ +  version: 0,
+│ +};
+│ +
+│ +const listeners = new Set<() => void>();
+│ +
+│ +function emit(): void {
+│ +  state.version += 1;
+│ +  listeners.forEach((listener) => listener());
+│ +}
+│ +
+│ +/** Show/hide the 3D hotspots; hiding also dismisses any open detail card. */
+│ +export function toggleAnnotations(): void {
+│ +  state = {
+│ +    hotspotsVisible: !state.hotspotsVisible,
+│ +    selectedId: null,
+│ +    version: state.version,
+│ +  };
+│ +  emit();
+│ +}
+│ +
+│ +export function setAnnotationsVisible(visible: boolean): void {
+│ +  if (state.hotspotsVisible === visible) return;
+│ +  state = { hotspotsVisible: visible, selectedId: null, version: state.version };
+│ +  emit();
+│ +}
+│ +
+│ +/** Select a hotspot for the detail card (id must be one of ANNOTATION_DEFS). */
+│ +export function selectAnnotation(id: string): void {
+│ +  if (!state.hotspotsVisible) return;
+│ +  if (!ANNOTATION_DEFS.some((def) => def.id === id)) return;
+│ +  state = { ...state, selectedId: id };
+│ +  emit();
+│ +}
+│ +
+│ … omitted 37 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+Note: getAnnotationSnapshot returns `state` object — useSyncExternalStore requires
+ stable snapshot; since we replace object on change and version increments, fine (
+getSnapshot returns same ref until change).
+
+Update debug.ts, SceneViewer (register meshes/objects, add hotspots component), ControlPanel UI
+.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch src/lib/debug.ts
+│ src/lib/debug.ts
+│ @@ -1,4 +1,5 @@
+│  import type { SceneDebugHandle } from '../types/debug';
+│ +import { getActiveAnnotations } from './annotations';
+│  import { sceneState } from './sceneStore';
+│
+│  /**
+🔧 Patch src/lib/debug.ts
+│ src/lib/debug.ts
+│ @@ -26,8 +26,7 @@
+│      },
+│      getLoadedNodeNames: () => [...sceneState.nodeNames],
+│      getNodeMaterialColor: (nodeName: string) => sceneState.nodeColors.get(nodeName) ?? null,
+│ -    // Annotations arrive in a later stage; V0 exposes none.
+│ -    getActiveAnnotations: () => [],
+│ +    getActiveAnnotations,
+│      isModelLoaded: () => sceneState.modelLoaded,
+│      getLastError: () => sceneState.lastError,
+│    };
+
+────────────────────────────────────────
+☤ Hermes
+Now update SceneViewer: register node objects/meshes + fit distance, and add the hotspots component.
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -1,8 +1,15 @@
+│  import { Suspense, useEffect, useMemo, useSyncExternalStore } from 'react';
+│  import * as THREE from 'three';
+│  import { Canvas, useThree } from '@react-three/fiber';
+│ -import { OrbitControls, useGLTF } from '@react-three/drei';
+│ +import { Html, OrbitControls, useGLTF } from '@react-three/drei';
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│ +import {
+│ +  ANNOTATION_DEFS,
+│ +  getAnnotationWorldPosition,
+│ +  selectAnnotation,
+│ +  subscribeAnnotations,
+│ +  getAnnotationSnapshot,
+│ +} from '../lib/annotations';
+│  import {
+│    FIELD_OF_VIEW,
+│    GLB_URL,
+🔧 Patch src/components/SceneViewer.tsx
+│ src/components/SceneViewer.tsx
+│ @@ -145,12 +145,17 @@
+│
+│      sceneState.defaultControlsTarget = center.clone();
+│      sceneState.defaultCameraPos = center.clone().addScaledVector(direction, fitDistance);
+│ +    sceneState.defaultFitDistance = fitDistance;
+│
+│      const names: string[] = [];
+│      scene.traverse((object) => {
+│        if (object.name) names.push(object.name);
+│        const mesh = object as THREE.Mesh;
+│        if (!mesh.isMesh || !object.name) return;
+│ +      // Register live references so the finish presets and the annotation
+│ +      // anchors always operate on the mounted (cloned) scene graph.
+│ +      sceneState.nodeObjects.set(object.name, object);
+│ +      sceneState.meshes.set(object.name, mesh);
+│        const material = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+│        if (material && (material as THREE.MeshStandardMaterial).color) {
+│          sceneState.nodeColors.set(object.name, toHexColor((material as THREE.MeshStandardMaterial).color));
+│ @@ -167,6 +172,10 @@
+│
+│      return () => {
+│        sceneState.modelLoaded = false;
+│ +      for (const name of names) {
+│ +        sceneState.nodeObjects.delete(name);
+│ +        sceneState.meshes.delete(name);
+│ +      }
+│      };
+│    }, [scene, onReady]);
+│
+
+────────────────────────────────────────
+Now add the Hotspots component (in-canvas, Html-based) and render it in the Canvas (
+inside Suspense with LampModel, after model load). Position: compute per render from
+ getAnnotationWorldPosition; recompute when visible toggles. The lamp is static, so computing
+ at render is fine. Use `Html` with `center` and a button; clicking calls selectAnnotation.
+ Need to avoid OrbitControls stealing pointer? Html renders DOM; click works.
+
+Also hotspot labels: requirement says label with data-testid hotspot-ann-base. I'll include label
+ text in hotspot.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -182,6 +182,39 @@
+│    return <primitive object={scene} />;
+│  }
+│
+│ +/**
+│ + * 3D hotspots anchored to the world center of each annotated node. Rendered
+│ + * as DOM overlays via drei <Html>, so they are styled/clickable like any
+│ + * button while tracking the 3D anchor in screen space.
+│ + */
+│ +function AnnotationHotspots() {
+│ +  const { hotspotsVisible } = useSyncExternalStore(subscribeAnnotations, getAnnotationSnapshot);
+│ +  if (!hotspotsVisible) return null;
+│ +
+│ +  return (
+│ +    <>
+│ +      {ANNOTATION_DEFS.map((def) => {
+│ +        const position = getAnnotationWorldPosition(def);
+│ +        if (!position) return null;
+│ +        return (
+│ +          <Html key={def.id} position={position} center zIndexRange={[30, 20]} wrapperClass="hotspot-wrap">
+│ +            <button
+│ +              type="button"
+│ +              className="hotspot-btn"
+│ +              data-testid={`hotspot-${def.id}`}
+│ +              title={def.label}
+│ +              onClick={() => selectAnnotation(def.id)}
+│ +            >
+│ +              <span className="hotspot-dot" />
+│ +              <span className="hotspot-label">{def.label}</span>
+│ +            </button>
+│ +          </Html>
+│ +        );
+│ +      })}
+│ +    </>
+│ +  );
+│ +}
+│ +
+│  interface SceneViewerProps {
+│    onModelReady?: () => void;
+│  }
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -234,6 +234,7 @@
+│        <SceneRegistration />
+│        <Suspense fallback={null}>
+│          <LampModel onReady={onModelReady} />
+│ +        <AnnotationHotspots />
+│        </Suspense>
+│        <OrbitControls
+│          makeDefault
+
+────────────────────────────────────────
+Note: hotspot positions computed once when toggled visible — but the store doesn't re
+-emit on model load. When annotations toggled after model loaded, positions computed
+ at that render. But if user toggles annotations before model loads... hotspotsVisible
+ true, positions null → no hotspots; after model loads no re-render. Edge case acceptable
+? Better: also subscribe to model loaded. Simple fix: in AnnotationHotspots, add a state
+ that re-renders when model loads — e.g. useSyncExternalStore on reset token? Not tied
+ to load. Add a version bump: in LampModel effect after registering, emit annotations
+ change. I'll export a `notifyAnnotationsChanged`... Actually emit() is internal; add
+ exported `bumpAnnotationRender()` that emits without changing state. Simplest: export
+ `emitAnnotationsUpdate()` in annotations.ts and call it after registration in LampModel.
+ But SceneViewer then rerenders hotspots. Add it.
+∴ Thought for 2s
+────────────────────────────────────────
+
+🔧 Patch src/lib/annotations.ts
+│ src/lib/annotations.ts
+│ @@ -93,6 +93,14 @@
+│    return state;
+│  }
+│
+│ +/**
+│ + * Nudge subscribers (e.g. the hotspot layer) to re-render without changing
+│ + * state — used after the model registers/drops its nodes so anchors appear.
+│ + */
+│ +export function emitAnnotationsUpdate(): void {
+│ +  emit();
+│ +}
+│ +
+│  /** Live debug-contract view: one entry per definition with current visibility. */
+│  export function getActiveAnnotations(): Array<{ id: string; targetNode: string; visible: boolean }> {
+│    return ANNOTATION_DEFS.map((def) => ({
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -5,6 +5,7 @@
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│  import {
+│    ANNOTATION_DEFS,
+│ +  emitAnnotationsUpdate,
+│    getAnnotationWorldPosition,
+│    selectAnnotation,
+│    subscribeAnnotations,
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -165,6 +165,8 @@
+│      sceneState.nodeNames = names;
+│
+│      sceneState.modelLoaded = true;
+│ +    // Hotspot anchors are only resolvable now that the nodes are registered.
+│ +    emitAnnotationsUpdate();
+│      // Defer applying the framing: OrbitControls may not have registered yet
+│      // when the GLTF cache makes the model resolve in the first commit.
+│      markInitialFramingPending();
+
+────────────────────────────────────────
+Also clear annotation selection + visibility on retry? setAnnotationsVisible(false
+) on retry would be good. App's handleRetry — add setAnnotationsVisible(false). Optional
+ but nice.
+
+Now rewrite ControlPanel with color switcher, annotations toggle, camera presets, and
+ annotation detail card. Also selected finish state — track locally in ControlPanel for active
+ style. Use useSyncExternalStore for annotations.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Now the ControlPanel UI:
+────────────────────────────────────────
+
+✍️ Write src/components/ControlPanel.tsx  0.1s
+│ src/components/ControlPanel.tsx
+│ @@ -1,7 +1,71 @@
+│ -import { requestResetCamera } from '../lib/sceneStore';
+│ +import { useState, useSyncExternalStore } from 'react';
+│ +import {
+│ +  ANNOTATION_DEFS,
+│ +  clearAnnotationSelection,
+│ +  getAnnotationSnapshot,
+│ +  subscribeAnnotations,
+│ +  toggleAnnotations,
+│ +} from '../lib/annotations';
+│ +import {
+│ +  FINISH_PRESETS,
+│ +  type FinishPreset,
+│ +  type CameraPreset,
+│ +  applyCameraPreset,
+│ +  applyFinishPreset,
+│ +  requestResetCamera,
+│ +} from '../lib/sceneStore';
+│
+│ -/** Floating UI: object info panel + reset camera button. */
+│ +const FINISH_LABELS: Record<FinishPreset, string> = {
+│ +  charcoal: 'Charcoal',
+│ +  crimson: 'Crimson Red',
+│ +  sage: 'Sage Green',
+│ +};
+│ +
+│ +const CAMERA_PRESETS: Array<{ preset: CameraPreset; label: string }> = [
+│ +  { preset: 'front', label: 'Front' },
+│ +  { preset: 'side', label: 'Side' },
+│ +  { preset: 'top', label: 'Top' },
+│ +];
+│ +
+│ +/** Detail card describing the currently selected annotation's part. */
+│ +function AnnotationDetailCard() {
+│ +  const { selectedId } = useSyncExternalStore(subscribeAnnotations, getAnnotationSnapshot);
+│ +  if (!selectedId) return null;
+│ +
+│ +  const def = ANNOTATION_DEFS.find((entry) => entry.id === selectedId);
+│ +  if (!def) return null;
+│ +
+│ +  return (
+│ +    <div data-testid="annotation-detail" className="annotation-detail">
+│ +      <div className="annotation-detail-head">
+│ +        <h2>{def.label}</h2>
+│ +        <button
+│ +          type="button"
+│ +          aria-label="Close annotation detail"
+│ +          className="annotation-close"
+│ +          onClick={clearAnnotationSelection}
+│ +        >
+│ +          &times;
+│ +        </button>
+│ +      </div>
+│ +      <p className="annotation-node">
+│ +        Node: <code>{def.targetNode}</code>
+│ +      </p>
+│ +      <p className="annotation-description">{def.description}</p>
+│ +    </div>
+│ +  );
+│ +}
+│ +
+│ +/** Floating UI: object info panel, finish presets, annotations and camera controls. */
+│  export default function ControlPanel() {
+│ +  const { hotspotsVisible } = useSyncExternalStore(subscribeAnnotations, getAnnotationSnapshot);
+│ +  const [activeFinish, setActiveFinish] = useState<FinishPreset | null>(null);
+│ +
+│ +  const handleFinish = (preset: FinishPreset) => {
+│ +    applyFinishPreset(preset);
+│ +    setActiveFinish(preset);
+│ +  };
+│ +
+│    return (
+│      <div className="control-panel">
+│        <section data-testid="info-panel" className="info-panel">
+│ @@ -13,6 +77,61 @@
+│            zoom and right-drag (or two-finger drag) to pan the model.
+│          </p>
+│        </section>
+│ +
+│ … omitted 62 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+One issue: ControlPanel's useSyncExternalStore snapshot — getAnnotationSnapshot returns `
+state` object, which changes identity on every emit including emitAnnotationsUpdate from
+ model registration. Fine.
+
+But: emitAnnotationsUpdate also triggers version bump — no problem.
+
+Also on retry in App: hide annotations. Add setAnnotationsVisible(false) in handle
+Retry.
+
+Now CSS additions.
+∴ Thought for 5s
+────────────────────────────────────────
+
+🔧 Patch src/App.tsx
+│ src/App.tsx
+│ @@ -4,6 +4,7 @@
+│  import ControlPanel from './components/ControlPanel';
+│  import ErrorBoundary from './components/ErrorBoundary';
+│  import SceneViewer from './components/SceneViewer';
+│ +import { setAnnotationsVisible } from './lib/annotations';
+│  import { installSceneDebug } from './lib/debug';
+│  import { GLB_URL, resetSceneStateForRetry, sceneState } from './lib/sceneStore';
+│
+🔧 Patch src/App.tsx
+│ src/App.tsx
+│ @@ -29,6 +29,7 @@
+│      useGLTF.clear(GLB_URL);
+│      THREE.Cache.clear();
+│      resetSceneStateForRetry();
+│ +    setAnnotationsVisible(false);
+│      setModelReady(false);
+│      setSceneGeneration((generation) => generation + 1);
+│    }, []);
+
+────────────────────────────────────────
+☤ Hermes
+Now the CSS for the new UI and hotspots:
+────────────────────────────────────────
+
+🔧 Patch src/index.css
+│ src/index.css
+│ @@ -115,6 +115,163 @@
+│    outline-offset: 2px;
+│  }
+│
+│ +/* ---- Tool sections: finish presets, annotations, camera presets ---- */
+│ +
+│ +.tool-section {
+│ +  width: 100%;
+│ +  padding: 10px 12px;
+│ +  background: var(--panel-bg);
+│ +  border: 1px solid var(--panel-border);
+│ +  border-radius: 12px;
+│ +  box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+│ +}
+│ +
+│ +.tool-label {
+│ +  margin: 0 0 8px;
+│ +  font-size: 11px;
+│ +  font-weight: 700;
+│ +  letter-spacing: 0.06em;
+│ +  text-transform: uppercase;
+│ +  color: var(--text-muted);
+│ +}
+│ +
+│ +.tool-row {
+│ +  display: flex;
+│ +  flex-wrap: wrap;
+│ +  gap: 8px;
+│ +}
+│ +
+│ +.tool-btn {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +  padding: 8px 12px;
+│ +  font-family: inherit;
+│ +  font-size: 13px;
+│ +  font-weight: 600;
+│ +  line-height: 1;
+│ +  color: var(--text);
+│ +  background: #fff;
+│ +  border: 1px solid var(--panel-border);
+│ +  border-radius: 9px;
+│ +  cursor: pointer;
+│ +  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+│ +}
+│ +
+│ +.tool-btn:hover {
+│ +  border-color: var(--accent);
+│ +}
+│ +
+│ +.tool-btn.is-active {
+│ +  border-color: var(--accent);
+│ +  box-shadow: 0 0 0 2px rgba(79, 70, 229, 0.25);
+│ +}
+│ +
+│ +.tool-btn:focus-visible {
+│ +  outline: 2px solid var(--accent);
+│ +  outline-offset: 2px;
+│ +}
+│ +
+│ +.color-swatch {
+│ +  width: 14px;
+│ +  height: 14px;
+│ +  border-radius: 50%;
+│ +  border: 1px solid rgba(0, 0, 0, 0.18);
+│ +  flex: none;
+│ +}
+│ +
+│ +/* ---- Annotation detail card ---- */
+│ +
+│ +.annotation-detail {
+│ +  margin-top: 10px;
+│ +  padding: 12px 14px;
+│ +  background: #fff;
+│ +  border: 1px solid var(--panel-border);
+│ +  border-radius: 10px;
+│ +}
+│ +
+│ … omitted 85 diff line(s) across 1 additional file(s)/section(s)
+💻 $ npm run build  1.2s
+
+────────────────────────────────────────
+Build passes. Also run lint quickly to be safe.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ npm run lint  0.7s
+
+────────────────────────────────────────
+Done. Verify nothing broke — V0 testids intact: info-panel, reset-camera-btn, loading-ind
+icator unchanged; debug contract same shape. Quick git status summary.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Build and lint pass clean. Summary of Evolution 01 changes:
+
+- src/lib/sceneStore.ts — added FINISH_PRESETS (charcoal #2b2d42, crimson #c1121f, sage #4f772d), applyFinishPreset() which recolors only lamp_base and lamp_shade (updating nodeColors so getNodeMaterialColor reflects the new hex immediately), applyCameraPreset(front|side|top) built on a shared damping-flushing placeCamera() helper that snapCameraToDefaultFraming() now also uses. New live registries nodeObjects/meshes and defaultFitDistance, all cleared on retry.
+- src/lib/annotations.ts (new) — three hotspot defs (ann-base → Weighted Base, ann-joint → Articulated Hinge, ann-shade → Directional Shade) with descriptions, a subscribable visible/selected store, and getActiveAnnotations() for the debug contract.
+- src/lib/debug.ts — getActiveAnnotations now returns real { id, targetNode, visible }[] reflecting the toggle state.
+- src/components/SceneViewer.tsx — LampModel registers live node/mesh references (with unmount cleanup and a hotspot nudge on load); new AnnotationHotspots component renders drei <Html> pills anchored to each target node's world bounding-box center, with data-testid="hotspot-ann-base|ann-joint|ann-shade", clickable to open the detail card.
+- src/components/ControlPanel.tsx — new sections: data-testid="color-switcher" with color-preset-charcoal|crimson|sage buttons (swatch + active state), toggle-annotations-btn, cam-preset-front|side|top, and the annotation-detail card showing label, target node, and description when a hotspot is clicked. V0 info-panel and reset-camera-btn untouched.
+- src/App.tsx — retry now also hides hotspots; src/index.css — styling for the new controls and hotspots.
+
+Verified: npm run build (tsc -b + vite build) exits 0 with no errors; npm run lint also clean. All V0 data-testids and the window.__SCENE_DEBUG__ contract are preserved.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-a35cb33ed56e2e9aac9a9ec28a28bbedb6cdef56f9e23a5bb3d9d19830e7d0ec
+
+Session:        local-a35cb33ed56e2e9aac9a9ec28a28bbedb6cdef56f9e23a5bb3d9d19830e7d0ec
+Duration:       1m 9s
+Messages:       46 (1 user, 44 tool calls)

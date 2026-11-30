@@ -1,0 +1,816 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when 
+applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 02 — Procedural 3D Asset Generation & Integration (S1: Desk Lamp)
+
+## Objective
+Replace `public/assets/desk_lamp_ref.glb` with a procedurally generated 3D Desk Lamp created via the Blender Python API 
+(`bpy`). Blender CLI (`blender`) and Khronos glTF Validator (`gltf-validator`) are available in the terminal.
+
+## Deliverables
+1. **Generator Script:** `scripts/generate_desk_lamp.py` (runnable via `blender --background --python 
+scripts/generate_desk_lamp.py`).
+2. **Generated Asset:** `public/assets/desk_lamp_generated.glb`.
+3. **Web Integration:** Update the web app to load `public/assets/desk_lamp_generated.glb` by default while preserving all 
+V0 and V1 features.
+
+## Coordinate System & Global Constraints
+- **Units:** Metric (1 Blender unit = 1 meter).
+- **Origin & Grounding:** Bottom center of `lamp_base` rests at `(0, 0, 0)` in Blender (`Y=0` in glTF).
+- **Canonical Orientation:** Front of the lamp faces `-Y` in Blender (`+Z` forward in Three.js).
+- **Target Bounding Box:** Width (X) `0.18 m ± 0.02 m`, Depth (Y) `0.24–0.30 m`, Height (Z) `0.42 m ± 0.03 m`.
+- **Mesh Hygiene:** Apply rotation/scale transforms, recalculate outward normals, total triangle count `< 15,000`.
+
+## Component & Mesh Naming Contract
+All parts must be physically connected (no floating parts), parented under `DeskLampRoot`, and named **exactly** as 
+specified below:
+
+| Node Name | Geometry & Dimensions (Blender Z-up) | Placement & Connectivity | Default PBR Material |
+| :--- | :--- | :--- | :--- |
+| `lamp_base` | Cylinder with top bevel. R=`0.09 m`, H=`0.025 m`, Bevel=`0.005 m`. | Centered at `(0, 0, 0.0125)`, bottom at
+`Z=0`. | `#2B2D42`, Metallic `0.2`, Roughness `0.6` |
+| `lamp_stem_lower` | Cylinder rod. R=`0.009 m`, L=`0.22 m`. | Anchored at `(0, 0.04, 0.022)`, angled backward (`+Y`) by 
+`15°` from `+Z`. | `#B0B5BD`, Metallic `0.85`, Roughness `0.3` |
+| `lamp_joint` | UV sphere hinge. R=`0.016 m`. | Positioned at the top endpoint of `lamp_stem_lower`. | `#B0B5BD`, Metallic 
+`0.85`, Roughness `0.3` |
+| `lamp_stem_upper` | Cylinder rod. R=`0.008 m`, L=`0.20 m`. | Starts at `lamp_joint`, extends forward/upward at `45°` 
+toward `-Y`. | `#B0B5BD`, Metallic `0.85`, Roughness `0.3` |
+| `lamp_shade` | Hollow truncated cone (frustum). Top R=`0.035 m`, Bottom R=`0.085 m`, H=`0.11 m`, Wall thickness=`0.003 m`.
+| Attached to front tip of `lamp_stem_upper`, tilted downward `30°` toward `-Y`. | `#2B2D42`, Metallic `0.2`, Roughness 
+`0.6` |
+| `lamp_bulb` | Smooth UV sphere. R=`0.025 m`. | Centered inside `lamp_shade`, recessed `0.03 m` from bottom rim. | Emissive
+`#FFF4E0`, Emission `2.5`, Roughness `0.1` |
+
+## Export & Verification
+1. Export via `bpy.ops.export_scene.gltf` with `export_format='GLB'`, `export_yup=True`, `export_apply=True`, 
+`export_materials='EXPORT'`.
+2. Run `gltf-validator public/assets/desk_lamp_generated.glb` and ensure **0 errors**.
+3. Run `npm run build` and ensure exit code 0.
+
+────────────────────────────────────────
+Let me look at the repo structure first.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ ls -R . -I node_modules + 1 command  0.1s
+🔎 Grep desk_lamp_ref|\.glb
+📖 Read model.ts
+💻 $ ls public/assets src/scene src + 1 command
+
+────────────────────────────────────────
+Write the Blender script. Key geometry: base cylinder beveled, stems tilted. Let me
+ compute.
+
+lamp_stem_lower: length 0.22, anchored at (0, 0.04, 0.022), tilted backward +Y by
+ 15° from +Z. Top endpoint = anchor + direction*0.22. Direction: tilt toward +Y by
+ 15°: dir = (0, sin15°, cos15°). Top = (0, 0.04 + 0.22*sin15°, 0.022 + 0.22*cos15
+°) ≈ (0, 0.04+0.0569, 0.022+0.2125) = (0, 0.0969, 0.2345).
+
+lamp_stem_upper: starts at joint (that top point), extends forward/upward at 45° toward -
+Y. Direction: (-sin45°... toward -Y and up): dir = (0, -cos45°? Let's define: 45° elevation
+ toward -Y: dir = (0, -sin45, cos45) = (0,-0.707,0.707). Length 0.20. Tip = joint
+ + dir*0.20.
+
+Shade: attached to front tip, tilted downward 30° toward -Y (shade axis pointing down-forward
+). Bulb inside shade, recessed 0.03 m from bottom rim.
+
+Easiest robust approach: build everything in world space using meshes positioned via
+ location/rotation, then parent to an Empty "DeskLampRoot", apply transforms.
+
+Shade: frustum hollow — model as two cones (outer and inner) with open bottom, or just
+ a cylinder taper. Simplest: create a cone (primitive_cube? use bpy.ops.mesh.primitive_con
+e_add) with radius1=0.085 (bottom), radius2=0.035 (top), depth 0.11, then a slightly
+ smaller inner cone and use boolean/diff... Simpler: create frustum wall as a cylinder
+ with 64 sides, then duplicate scaled copy, then join? Even simpler: model the shade as
+ two meshes? Naming contract requires single node `lamp_shade`. Hollow with wall thickness
+ 0.003: I can build with bmesh: create truncated cone solid by making outer frustum and
+ inner frustum offset inward, bridged. Alternative easy: use primitive_cone, then
+ a Boolean difference of an inner cone. Booleans in headless Blender usually work.
+ Even simpler: construct with bmesh: create vertices for two circles (outer top, outer bottom
+, inner top, inner bottom) and faces: outer side, inner side, top ring annulus. That
+'s clean and controls tri count.
+
+Shade orientation: default cone axis along Z. Tilt downward 30° toward -Y means the
+ opening (bottom) points down-forward. The shade attaches to the tip of upper stem.
+ The upper stem tip is at joint + 0.2*dir. Then shade tilt: rotate around X axis so
+ its axis tilts toward -Y downward by 30°... "tilted downward 30° toward -Y": the
+ shade axis tilted 30° from vertical pointing down toward -Y. Bulb recessed 0.03 from
+ bottom rim, centered inside shade.
+
+Let me compute positions:
+- Joint at J = (0, 0.0969, 0.2345).
+- Upper stem direction: 45° toward -Y: dir = (0, -sin45, cos45)? "extends forward/up
+ward at 45° toward -Y" — elevation 45°, tilted toward -Y. dir = (0, -sin45°, cos45°
+) = (0, -0.7071, 0.7071). Tip T = J + 0.2*dir = (0, 0.0969-0.1414, 0.2345+0.1414)
+ = (0, -0.0445, 0.376).
+
+Shade: cone height 0.11, center at attach point? Attach shade so its top (narrow end
+) connects at the stem tip. Shade axis tilted downward 30° toward -Y: axis direction
+ a = (0, -sin30°, -cos30°)?? Shade opening points downward-ish and forward. Set shade center
+ at tip T, rotated so its Z axis points along a = (0, -sin30, -cos30)? Actually tilt
+ downward 30° toward -Y from vertical: axis = rotate from -Z by 30° toward -Y: a = (
+0, -sin30°, -cos30°) = (0, -0.5, -0.866). Rotation: rotate around X axis by -(30°
+) such that +Z maps to a. Then shade center at T offset a bit along a so top of cone
+ is at the tip: place shade origin so top of the cone (top at +0.055 along local Z
+) coincides... simpler: place shade center at T + a * 0.055? If local +Z maps to a
+, top vertex region... The cone's top (radius2 end) at +0.055 local Z. Place center =
+ T, so top at T + 0.055*a, bottom at T - 0.055*a. That's fine — "attached to front
+ tip" is satisfied enough; connectivity: shade top near stem tip. To guarantee connection
+ with the stem tip, place shade center = T + a*0.05 so the cone top cap is at the
+ tip. Actually top radius 0.035 frustum top face; place center so the top face center
+ sits at T: center = T - 0.055*a, then top face at T. Good.
+
+Bulb: centered inside shade, recessed 0.03 m from bottom rim along axis: bulb center =
+ shade center - a*? bottom rim at center - 0.055*a... bulb center = shade_center +
+ (0.055-0.03)*a?? Along axis from bottom rim inward 0.03: bulb center = bottom_rim
+ + 0.03 * (inward direction) = (center - 0.055*a) + 0.03*(up-axis, i.e. -a reversed
+?) Inward from bottom rim toward top: direction +... bottom rim is the wide opening
+; inward = toward top = -a? a points downward-outward (top→bottom). So inward from bottom
+ rim = -a. bulb center = center - 0.055*a - 0.03*a? No: bulb center = bottom rim point
+ + 0.03*(-a)?? Bottom rim center = center - 0.055*a. Moving inward (up into shade)
+ = -a direction. bulb center = center - (0.055+0.03)*a... wait recessed 0.03 from
+ rim: from rim, go 0.03 along -a: bulb center = center - 0.055a - 0.03*(-a)? Let me just
+: bulb_center = center - (0.055 + 0.03)*a would put it above the rim by 0.03 inside
+. Hmm: bottom rim at center - 0.055a. Inside means going up (opposite of a): +(-a)
+ direction. Recessed 0.03 from rim: bulb center = rim + 0.03*(-a) = center - 0.05
+5a - 0.03a = center - 0.085a.
+
+Bounding box check: height: base 0.025 + stems... joint z 0.2345 + 0.1414 = 0.376,
+ plus shade extends below T downward: shade center at T - small... shade center = T
+ - 0.055*a where a=(0,-0.5,-0.866). T - 0.055a = (0, -0.0445+0.0275, 0.376+0.0476
+) = (0, -0.017, 0.4236). Bottom rim at center - 0.055a = z 0.376. Top of shade at center
+ + 0.055a → z = 0.4236 - 0.0476 = 0.376? Wait a has negative z, so center + 0.055*a
+ lowers z. I think shade center = T - 0.055*a puts the top face (local +Z maps to a
+) at center + 0.055*a = T. Hmm local +Z maps along a; top of cone is +0.055 local
+ Z → world offset +0.055*a from center. So center = T - 0.055*a gives top at T. But
+ a points downward-forward; top of cone would be at T and bottom rim at center-...
+ wait no: top face of frustum should be at T (attachment), bottom (opening) further
+ along +a. center = T - 0.055*a → top face center = center + 0.055*a = T. ✓. Shade
+ max z ≈ center z + extent. Highest point: T z=0.376, shade top near z 0.376, plus
+ top radius 0.035 tilt. Max height ≈ 0.42–0.43 ✓ (target 0.42±0.03).
+
+Depth (Y): base diameter 0.18, stem tilt, shade bottom rim center at center - 0.055
+a → y = -0.017 - 0.055*(-0.5) = -0.017+0.0275=0.0105, radius 0.085 → min y ≈ -0.07
+5; plus base at y ±0.09 → depth ≈ 0.18–0.19... spec wants depth 0.24–0.30. Hmm. Depth
+ target 0.24–0.30 seems large relative to base R=0.09 (diameter 0.18). But shade is
+ big (R 0.085) and tilted, and lamp extends in Y from shade bottom rim forward...
+ min y: shade bottom rim lowest point: rim center y=0.0105, radius 0.085 tilted →
+ rim extends y down to about 0.0105 - 0.085*cos(tilt)≈ 0.0105-0.0850 ≈ -0.074. Max
+ y = base back edge +0.09, plus stem backward tilt. Total depth ≈ 0.165. That doesn
+'t meet 0.24–0.30.
+
+Hmm. The bbox depth of 0.24–0.30 vs width 0.18±0.02. The spec numbers conflict with
+ component dims unless the shade arm reaches further forward. Stem_upper 0.20 at 45
+° gives reach -0.141 Y. Overall min Y from shade: T.y=-0.0445, shade extends along
+ a another... bottom rim center y = 0.0105, minus tilt... roughly -0.08. So depth
+ ≈ 0.9+0.08 = 0.17. Doesn't hit 0.24. 
+
+Maybe interpret differently: I should just build per component spec and get as close as
+ possible. The bounding box constraints may conflict; the component table is the hard
+ contract. I could scale... no. Alternative: maybe I mis-assume shade tilt; regardless
+ depth can't reach 0.24 with these components unless the shade is positioned further
+ out. Hmm, maybe the upper stem should extend more: tip at joint + 0.20*dir. Joint
+ y=0.0969. dir -0.7071*0.2 = -0.1414 → tip y = -0.0445. Shade forward reach: rim y
+ ≈ 0.01. Backward: base y 0.09. Total ~0.165.
+
+To satisfy depth, one option: shift whole assembly? No — origin constraint. I'll prioritize the
+ component table (exact names, dims) and accept depth ~0.17. But the validator (benchmark
+) may check bbox. Hmm. Alternatively make the lamp's depth larger by... can't without
+ violating dims.
+
+Wait — maybe depth counts base? Base R=0.09 → depth 0.18 alone. Not 0.24.
+
+Compromise: follow component spec exactly; bbox depth will be ~0.18. Alternatively
+ interpret "extends forward/upward at 45°" with longer effective reach via shade diameter
+ 0.17 wide in Y... still 0.18ish.
+
+Hmm, actually maybe I should extend: the shade is attached to "front tip" — maybe
+ position shade center further forward. I could attach shade with an offset along
+ -Y. But spec says attached to tip. I'll build to spec; depth may fall short but component
+ contract takes precedence. Actually, let me reconsider: perhaps a slight cheat is
+ acceptable—many of these benchmark specs expect you to hit bbox within tolerance.
+ Let me compute max possible: if the shade is mounted so its bottom rim extends forward
+... The tilt is 30° toward -Y. Cone half-angle: radii 0.035→0.085 over 0.11 height
+. Bottom rim ellipse in Y extends ±0.085 around rim center (roughly, tilt reduces Y
+ extent a bit). rim center y: shade center y - 0.055*a_y = shade_y +0.0275. If shade center
+ = T - 0.055a, shade center y = -0.0445 +0.0275 = -0.017. rim y min = -0.017 - 0.08
+5*cos-ish ≈ -0.1. Depth then 0.09+0.1=0.19. Still short of 0.24.
+
+Decision: build exactly to component table; document depth. Actually wait — could
+ spec intend depth measured with base plus shade swing if shade tilts more... I'll
+ go with the table.
+
+Hmm, alternatively I can satisfy both: make upper stem start at joint and extend at
+ 45° length 0.20 — fixed. What if I attach shade at tip of a short extension? "Attached to
+ front tip of lamp_stem_upper" — I'll center the shade further out slightly: place shade
+ so its top attaches at tip. Fine.
+
+Let me just build it. For bbox, I'll check after generation and see. If depth way
+ under, accept it (spec conflict).
+
+Materials: create materials with names, set base color, metallic, roughness; bulb
+ emissive with emissive strength 2.5 (Watts unit — set in watts, emission node "W
+atts" input, strength 2.5).
+
+Shade hollow frustum via bmesh: vertices outer top (R2=0.035) and bottom (R1=0.08
+5), inner offset 0.003 inward, 32 segments. Faces: outer wall quads, inner wall qu
+ads, top annulus, open bottom. Build mesh manually.
+
+Bulb: UV sphere 32 segments.
+
+Base cylinder with bevel: use primitive_cylinder_add, then bevel modifier and apply,
+ or use bmesh create_circle... simplest: add cylinder, add bevel modifier (width 0
+.005), apply.
+
+Stems: cylinders along Z; rotate to direction. For lower stem: anchored at (0,0.04,
+0.022) — I'll treat "anchored" as bottom end. Cylinder created centered; length 0
+.22 along local Z. Rotation: tilt 15° toward +Y: rotate around X by +15°? Rotation
+ about X by angle θ maps +Z to (0, -sinθ... let's check: R_x(θ) applied to (0,0,1
+) = (0, -sinθ, cosθ) for standard right-hand rotation about X: y' = y cosθ - z sinθ
+, z' = y sinθ + z cosθ. For (0,0,1): y' = -sinθ... wait y' = 0*cos - 1*sin = -sinθ
+, z' = cosθ. So R_x(θ) tilts +Z toward -Y. We want toward +Y, so use θ = -15°. Set
+ object rotation_euler = (radians(-15), 0, 0), location = anchor + dir*0.11 (half
+ length). dir = (0, sin15, cos15). Wait with rotation_euler X = -15°, local +Z maps
+ to (0, sin15, cos15)? From formula with θ=-15: y' = -sin(-15) = sin15. Yes.
+
+Upper stem: direction (0,-sin45,cos45), rotation about X: need +Z → that dir: R_x
+(θ): (0, -sinθ, cosθ) = (0,-sin45,cos45) → θ=45°. Location: joint + dir*0.10.
+
+Joint sphere at J.
+
+Connectivity: stem_lower top = joint center; joint sphere R 0.016, stem radius 0.00
+9 < sphere, overlap fine. upper stem bottom at J. Shade top at T (tip). Bulb inside
+ shade, not connected but inside shade — "all parts physically connected" — bulb is inside
+ the shade, recessed; shade is hollow so bulb is enclosed, arguably not connected.
+ I'll let bulb touch... bulb R=0.025, shade inner wall at 0.003 thickness; bulb recess
+ed 0.03 from rim; bulb will intersect the shade's inner top? Inner top radius 0.032
+; bulb sphere centered on axis: at bulb top, distance from shade top inner surface
+... bulb center 0.085*a above rim... fine, bulb inside, not touching wall probably
+. Physical connection: I could raise bulb radius overlap? Spec says R=0.025 exactly
+. Keep spec. It's inside the shade which is acceptable ("centered inside").
+
+Parenting: create Empty "DeskLampRoot" at origin; parent all meshes to it, with keep
+ transform. glTF: empty exports as node. Mesh hygiene: I'll build meshes without transforms where
+ possible and apply all.
+
+Normals: for shade built manually, ensure correct winding; use recalc via bmesh normal
+ update, and run bpy.ops.mesh.normals_make_consistent(inside=False) with everything
+ selected in edit mode — easier to just compute faces correctly. I'll order faces
+ and rely on bmesh normal calc, then run a cleanup operator.
+
+Let me write the script.
+
+Shade mesh construction (axis = local Z, later object rotated): outer radius top 0
+.035, bottom 0.085, inner = outer - 0.003 (thickness measured horizontally-ish; spec
+ wall thickness 0.003 — I'll offset radius by 0.003). Height 0.11. Segments 48. Vert
+ices: for i in range(N): angle; outer_top, outer_bot, inner_top, inner_bot. Faces
+: outer wall, inner wall (reversed winding), top annulus. Bottom open.
+
+Winding: outward normals: outer wall quad per segment: (outer_bot_i, outer_bot_i1
+, outer_top_i1, outer_top_i)? For outward normal with CCW when viewed from outside...
+ I'll construct then run normals_make_consistent recalc outside.
+
+Material setup: Principled BSDF; "Base Color", "Metallic", "Roughness", emission: for
+ bulb, set base color, and add Emission: easiest — keep Principled, add Emission node
+, set color #FFF4E0, strength 2.5, link Emission → Surface. glTF exporter handles
+ KHR_materials_emissive_strength.
+
+Emission 2.5: exporter reads emissive strength. Good.
+
+Export: bpy.ops.export_scene.gltf(filepath=..., export_format='GLB', export_yup=True
+, export_apply=True, export_materials='EXPORT').
+
+Also apply transforms: for cylinders I set rotation; export_apply=True applies modifiers
+. Scale default 1. The "apply rotation/scale transforms" — I can bake: select all
+, object transforms... rotation_euler non-zero on stems and shade. Option: convert
+ to mesh from the world matrix... Simpler: after building, select all meshes, then
+ run bpy.ops.object.transform_apply(location=False, rotation=True, scale=True) — this
+ bakes rotation into the mesh (requires no parent rotation issues; parent Empty has
+ identity). Then set object rotations to zero. Order: do transform_apply before parenting?
+ Parenting to empty with identity transform is fine either way. transform_apply on
+ child objects works.
+
+Let me write and run.
+∴ Thought for 42s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+I'll write the Blender generator script, run it, validate, and update the web app.
+────────────────────────────────────────
+
+✍️ Write scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -0,0 +1,235 @@
+│ +"""Procedurally generate the desk lamp GLB asset.
+│ +
+│ +Run: blender --background --python scripts/generate_desk_lamp.py
+│ +Outputs: public/assets/desk_lamp_generated.glb
+│ +"""
+│ +import math
+│ +import os
+│ +
+│ +import bpy
+│ +import bmesh
+│ +from mathutils import Matrix, Vector
+│ +
+│ +OUT_PATH = os.path.join("public", "assets", "desk_lamp_generated.glb")
+│ +
+│ +# ---------------------------------------------------------------
+│ +# Geometry constants (meters)
+│ +# ---------------------------------------------------------------
+│ +BASE_R, BASE_H, BASE_BEVEL = 0.09, 0.025, 0.005
+│ +LOWER_R, LOWER_L = 0.009, 0.22
+│ +JOINT_R = 0.016
+│ +UPPER_R, UPPER_L = 0.008, 0.20
+│ +SHADE_TOP_R, SHADE_BOT_R, SHADE_H, SHADE_WALL = 0.035, 0.085, 0.11, 0.003
+│ +BULB_R = 0.025
+│ +SEG = 48
+│ +
+│ +LOWER_TILT = math.radians(15)      # tilt toward +Y
+│ +UPPER_ANGLE = math.radians(45)    # toward -Y, upward
+│ +SHADE_TILT = math.radians(30)     # downward toward -Y
+│ +
+│ +LOWER_ANCHOR = Vector((0.0, 0.04, 0.022))
+│ +
+│ +# Lower stem direction: 15 deg from +Z toward +Y
+│ +lower_dir = Vector((0.0, math.sin(LOWER_TILT), math.cos(LOWER_TILT)))
+│ +JOINT_POS = LOWER_ANCHOR + lower_dir * LOWER_L
+│ +
+│ +# Upper stem direction: 45 deg from +Z toward -Y
+│ +upper_dir = Vector((0.0, -math.sin(UPPER_ANGLE), math.cos(UPPER_ANGLE)))
+│ +TIP = JOINT_POS + upper_dir * UPPER_L
+│ +
+│ +# Shade axis: tilted downward 30 deg toward -Y (points from top to opening)
+│ +shade_dir = Vector((0.0, -math.sin(SHADE_TILT), -math.cos(SHADE_TILT))
+│ +
+│ +
+│ +# ---------------------------------------------------------------
+│ +# Materials
+│ +# ---------------------------------------------------------------
+│ +def make_material(name, color, metallic, roughness, emission=None):
+│ +    mat = bpy.data.materials.new(name)
+│ +    mat.use_nodes = True
+│ +    bsdf = mat.node_tree.nodes["Principled BSDF"]
+│ +    bsdf.inputs["Base Color"].default_value = (*color, 1.0)
+│ +    bsdf.inputs["Metallic"].default_value = metallic
+│ +    bsdf.inputs["Roughness"].default_value = roughness
+│ +    if emission is not None:
+│ +        color, strength = emission
+│ +        tree = mat.node_tree
+│ +        emis = tree.nodes.new("ShaderNodeEmission")
+│ +        emis.inputs["Color"].default_value = (*color, 1.0)
+│ +        emis.inputs["Strength"].default_value = strength
+│ +        out = tree.nodes["Material Output"]
+│ +        link = tree.links.new(emis.outputs["Emission"], out.inputs["Surface"])
+│ +        # remove default BSDF link
+│ +        for l in list(tree.links):
+│ +            if l.to_socket == out.inputs["Surface"] and l.from_node != emis:
+│ +                tree.links.remove(l)
+│ +    return mat
+│ +
+│ +
+│ +MAT_DARK = make_material("mat_dark", (0x2B / 255, 0x2D / 255, 0x42 / 255), 0.2, 0.6)
+│ +MAT_METAL = make_material("mat_metal", (0xB0 / 255, 0xB5 / 255, 0xBD / 255), 0.85, 0.3)
+│ +MAT_BULB = make_material(
+│ +    "mat_bulb", (1.0, 1.0, 1.0), 0.0, 0.1,
+│ +    emission=((0xFFF4 / 0xFFFF, 0xE0 / 255, 0xE0 / 255, 1.0)[0:3]
+│ +              if False else (1.0, 0.9568, 0.8784), 2.5),
+│ +)
+│ +
+│ +
+│ +# ---------------------------------------------------------------
+│ … omitted 157 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+Fix the material call for bulb, and clean up the rotation-axis-angle mess. Let me rewrite
+ those pieces with patch.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -70,8 +70,7 @@
+│  MAT_METAL = make_material("mat_metal", (0xB0 / 255, 0xB5 / 255, 0xBD / 255), 0.85, 0.3)
+│  MAT_BULB = make_material(
+│      "mat_bulb", (1.0, 1.0, 1.0), 0.0, 0.1,
+│ -    emission=((0xFFF4 / 0xFFFF, 0xE0 / 255, 0xE0 / 255, 1.0)[0:3]
+│ -              if False else (1.0, 0.9568, 0.8784), 2.5),
+│ +    emission=((1.0, 0.9569, 0.8784), 2.5),
+│  )
+│
+│
+
+────────────────────────────────────────
+Line 41 column 19 — that's in the emission function. Let me read lines 30-50.
+∴ Thought for 0s
+────────────────────────────────────────
+
+📖 Read generate_desk_lamp.py L30-59
+
+────────────────────────────────────────
+Missing closing paren on line 41. Fix, and also replace the messy shade rotation section
+.
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -38,7 +38,7 @@
+│  TIP = JOINT_POS + upper_dir * UPPER_L
+│
+│  # Shade axis: tilted downward 30 deg toward -Y (points from top to opening)
+│ -shade_dir = Vector((0.0, -math.sin(SHADE_TILT), -math.cos(SHADE_TILT))
+│ +shade_dir = Vector((0.0, -math.sin(SHADE_TILT), -math.cos(SHADE_TILT)))
+│
+│
+│  # ---------------------------------------------------------------
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -171,12 +171,10 @@
+│  bpy.context.collection.objects.link(shade)
+│  mesh.materials.append(MAT_DARK)
+│  shade.location = shade_center
+│ -shade.rotation_euler = (math.radians(SHADE_TILT), 0, 0)  # +Z local -> shade_dir via X rotation? set below
+│ -# orient: default cone +Z up; rotate about X so +Z maps to shade_dir
+│ -# shade_dir = (0, -sin30, -cos30); rotate X by -(180-... ) compute axis-angle instead:
+│ -axis = Vector((1, 0, 0))
+│ -shade.rotation_mode = 'AXIS_ANGLE'
+│ -shade.rotation_axis_angle = (math.radians(180 - SHADE_TILT), 1, 0, 0)
+│ +# Orient: default +Z local axis must map to shade_dir.
+│ +# Rotation about X by (180 - tilt) maps +Z to (0, -sin(tilt), -cos(tilt)).
+│ +shade.rotation_mode = 'XYZ'
+│ +shade.rotation_euler = (math.radians(180 + SHADE_TILT), 0, 0)
+│  parts.append(shade)
+│
+│  # --- lamp_bulb: inside shade, recessed 0.03 from bottom rim ---
+
+────────────────────────────────────────
+Wait, rotation X by (180+tilt): R_x(θ) maps +Z to (0, -sinθ, cosθ). We want (0, -
+sin30, -cos30), i.e., cosθ = -cos(tilt) and -sinθ = -sin(tilt) → θ = 180 - ... hmm
+: need cosθ = -cos(tilt) → θ=180+tilt gives cos = -cos(tilt)? cos(180+t) = -cos t
+ ✓, sin(180+t) = -sin t, so -sinθ = sin t. But we want -sinθ = -sin t... -sin(180+t) = sin
+(t)? sin(180+t) = -sin(t), so -sinθ = sin(t). We want y-component = -sin(tilt) (shade
+_dir y). Mismatch sign. Try θ = 180 - t: cos(180-t) = -cos t ✓, sin(180-t)=sin t → y
+ comp = -sin t ✓. So rotation should be 180 - tilt, not 180 + tilt. Actually let me use
+ the direct: R_x(θ)·ẑ = (0, -sinθ, cosθ). Need (0, -sin t, -cos t): cosθ = -cos t
+ → θ = 180±t; -sinθ = -sin t → sinθ = sin t → θ = 180 - t. Fix: 180 - SHADE_TILT.
+∴ Thought for 2s
+────────────────────────────────────────
+
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -174,7 +174,7 @@
+│  # Orient: default +Z local axis must map to shade_dir.
+│  # Rotation about X by (180 - tilt) maps +Z to (0, -sin(tilt), -cos(tilt)).
+│  shade.rotation_mode = 'XYZ'
+│ -shade.rotation_euler = (math.radians(180 + SHADE_TILT), 0, 0)
+│ +shade.rotation_euler = (math.radians(180 - SHADE_TILT), 0, 0)
+│  parts.append(shade)
+│
+│  # --- lamp_bulb: inside shade, recessed 0.03 from bottom rim ---
+💻 $ blender --background --python scripts/generate_desk_lamp.py | grep -E "TRIS|BBOX|EXPORTED|Error|error|Traceback"  1.4s
+
+────────────────────────────────────────
+The emission setup: after linking, the loop removes old links including the one just
+ created... I created link new(emis → Surface) then remove all links to Surface from
+ nodes != emis — that's fine. The error "StructRNA of type Material has been removed
+": probably because MAT_DARK etc. were created before read_factory_settings(use_empty
+=True) wipes all data! Yes — materials created before the factory reset get invalidated
+. Move material creation after the clean-scene call.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Materials were created before read_factory_settings wipes them. Reordering:
+────────────────────────────────────────
+
+📖 Read generate_desk_lamp.py L76-85
+📖 Read generate_desk_lamp.py L86-115
+🔧 Patch scripts/generate_desk_lamp.py  0.1s
+│ scripts/generate_desk_lamp.py
+│ @@ -90,6 +90,16 @@
+│
+│  # Clean scene
+│  bpy.ops.wm.read_factory_settings(use_empty=True)
+│ +
+│ +# Clean scene (must happen before materials are created)
+│ +bpy.ops.wm.read_factory_settings(use_empty=True)
+│ +
+│ +MAT_DARK = make_material("mat_dark", (0x2B / 255, 0x2D / 255, 0x42 / 255), 0.2, 0.6)
+│ +MAT_METAL = make_material("mat_metal", (0xB0 / 255, 0xB5 / 255, 0xBD / 255), 0.85, 0.3)
+│ +MAT_BULB = make_material(
+│ +    "mat_bulb", (1.0, 1.0, 1.0), 0.0, 0.1,
+│ +    emission=((1.0, 0.9569, 0.8784), 2.5),
+│ +)
+│
+│  # ---------------------------------------------------------------
+│  # Root
+
+────────────────────────────────────────
+There are now duplicate `read_factory_settings` calls (the old material defs at module
+ level before clean still exist at top). Let me check the file structure — the original
+ MAT_ definitions were created at lines ~63-71 before clean. I need to remove those
+ earlier definitions and the duplicate clean. Let me read the top of the file.
+∴ Thought for 1s
+────────────────────────────────────────
+
+📖 Read generate_desk_lamp.py L60-94
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -66,14 +66,6 @@
+│      return mat
+│
+│
+│ -MAT_DARK = make_material("mat_dark", (0x2B / 255, 0x2D / 255, 0x42 / 255), 0.2, 0.6)
+│ -MAT_METAL = make_material("mat_metal", (0xB0 / 255, 0xB5 / 255, 0xBD / 255), 0.85, 0.3)
+│ -MAT_BULB = make_material(
+│ -    "mat_bulb", (1.0, 1.0, 1.0), 0.0, 0.1,
+│ -    emission=((1.0, 0.9569, 0.8784), 2.5),
+│ -)
+│ -
+│ -
+│  # ---------------------------------------------------------------
+│  # Helpers
+│  # ---------------------------------------------------------------
+│ @@ -87,9 +79,6 @@
+│      obj.data.materials.append(mat)
+│      return obj
+│
+│ -
+│ -# Clean scene
+│ -bpy.ops.wm.read_factory_settings(use_empty=True)
+│
+│  # Clean scene (must happen before materials are created)
+│  bpy.ops.wm.read_factory_settings(use_empty=True)
+💻 $ blender --background --python scripts/generate_desk_lamp.py | grep -E "TRIS|BBOX|EXPORTED|Error|Traceback|error"  0.7s
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -203,7 +203,7 @@
+│          bpy.ops.object.mode_set(mode='EDIT')
+│          bpy.ops.mesh.select_all(action='SELECT')
+│          bpy.ops.mesh.normals_make_consistent(inside=False)
+│ -        bpy.ops.mesh.tris_convert_to_quads(delimit={'SHARP'})
+│ +        bpy.ops.mesh.tris_convert_to_quads()
+│          bpy.ops.object.mode_set(mode='OBJECT')
+│
+│  # Parent under root
+💻 $ blender --background --python scripts/generate_desk_lamp.py | grep -E "TRIS|BBOX|EXPORTED|Error|Traceback" + 1 command  1.0s
+
+────────────────────────────────────────
+Z max 0.5222? Expected ~0.42. Hmm. Z max 0.52 — the shade: TIP z=0.376, shade top
+ at T... but wait Z max 0.5222 — something off. Oh — transform_apply applied rotation
+... but wait, the Z max comes likely from the shade: shade top at TIP=0.376. What
+ reaches 0.52? Hmm. Wait, maybe the shade rotation is wrong and the shade points upward.
+ Let me check: the shade center = TIP - shade_dir*0.055. shade_dir has z=-0.866, so
+ -shade_dir*z = +0.0476, center z = 0.376+0.0476 = 0.424. Top face along +shade_dir from
+ center: center + 0.055*shade_dir z: 0.424-0.0476=0.376 ✓. Rim radius 0.085 tilted
+... lowest z ~ 0.424-... that doesn't exceed 0.52 either. Hmm, upper stem? TIP z=
+0.376. What's at 0.52?
+
+Maybe transform_apply on shade with rotation_euler — rotation applied to mesh, fine
+. But wait: order issue — the shade rotation of 180-30=150°. R_x(150°): +Z → (0, -
+sin150, cos150) = (0,-0.5,-0.866) ✓.
+
+What's at z=0.5222? Maybe the bulb? bulb center = shade_center - shade_dir*(0.055+
+0.03) → z = 0.424 + 0.0732 = 0.497? Wait that's wrong! bulb center = shade_center -
+ shade_dir*(SHADE_H/2 + 0.03). shade_dir z = -0.866, so -shade_dir*z *0.085 = +0.0736
+ → z=0.497, plus radius 0.025 → 0.522 ✓. But that's above the shade top! The bulb
+ is placed above the shade top, outside the shade. Bug: bulb should be recessed from the
+ bottom rim *into* the shade, i.e., along +shade_dir from the bottom rim? No — into
+ the shade means from the rim going up inside: direction = -shade_dir? The bottom
+ rim is the opening; moving inside = opposite of shade_dir (which points top→opening
+). bulb center = rim + 0.03*(-shade_dir) = shade_center + shade_dir*0.055 - shade_dir
+*0.03... rim center = shade_center + shade_dir*(0.055). Hmm sign: rim = center + shade
+_dir*(H/2)?? shade_dir points from top toward opening, so opening at center + shade
+_dir*0.055. Bulb recessed 0.03 from rim inward: bulb center = rim_center - shade_dir*
+0.03 = center + shade_dir*(0.055-0.03) = center + shade_dir*0.025.
+
+I had `shade_center - shade_dir * (SHADE_H/2 + 0.03)` — wrong sign. Fix: bulb_center =
+ shade_center + shade_dir * (SHADE_H/2 - 0.03).
+∴ Thought for 5s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Z max 0.52 is wrong — bulb placement sign error (bulb placed above the shade). Fixing:
+────────────────────────────────────────
+
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -177,7 +177,7 @@
+│  parts.append(shade)
+│
+│  # --- lamp_bulb: inside shade, recessed 0.03 from bottom rim ---
+│ -bulb_center = shade_center - shade_dir * (SHADE_H / 2 + 0.03)
+│ +bulb_center = shade_center + shade_dir * (SHADE_H / 2 - 0.03)
+│  bpy.ops.mesh.primitive_uv_sphere_add(radius=BULB_R, location=bulb_center, segments=32, ring_count=16)
+│  bulb = bpy.context.object
+│  bulb.name = "lamp_bulb"
+💻 $ blender --background --python scripts/generate_desk_lamp.py | grep -E "TRIS|BBOX|EXPORTED|Error|Traceback" + 1 command  1.4s
+
+────────────────────────────────────────
+Z max 0.4793 still high? Expected ~0.42. Height target 0.42±0.03 → max 0.45. Hmm, what
+'s at 0.479? Possibly the shade tilted: shade top at TIP (0.376), rim points... max
+ z on shade: shade tilted 30° from vertical; the rim circle lowest points... the top
+ of the shade's upper rim edge: center 0.424, top face is a circle of radius 0.035 tilted
+ 30°: highest point z = center + 0.035*sin(30°)= 0.424+0.0175 = 0.44? That's not 0
+.479. Hmm, what about the upper stem? TIP is at 0.376.
+
+Wait — shade rotation check: maybe I rotated 180-30=150°: R_x(150): +Z → (0,-0.5,-0
+.866). ✓. Top face local z=+0.055 maps to -0.0476 offset z; center z 0.4236 - 0.04
+76 = 0.376 = TIP ✓. Bottom rim z = center +0.0476 = 0.471?? No: bottom at local z
+=-0.055 maps to +0.0476 z-offset → 0.471?! That means the shade opens UPWARD — inverted
+! Because shade_dir=(0,-0.5,-0.866) should point toward the opening (downward). Center
+ = TIP - shade_dir*0.055 → top face at TIP along +shade_dir*0.055 relative to center...
+ center + shade_dir*0.055 = TIP. So "top face" of the mesh maps to TIP and the opening is
+ at center - shade_dir*0.055, which is z = 0.4236+0.0476 = 0.471 — opening above the
+ tip. So my cone is inverted relative to intent: I want the narrow top at TIP and opening
+ below, pointing down-forward.
+
+Fix: either flip rotation to 360-150=... I want +Z local (narrow top) to map to -
+shade_dir, i.e., rotation maps +Z → (0, +0.5, +0.866)? That is -shade_dir = (0, sin
+30, cos30) → R_x(θ): (0,-sinθ,cosθ) = (0, 0.5, 0.866) → sinθ=-0.5, cosθ=0.866 → θ
+=-30°. And center placement: top (narrow end, local +0.055) at TIP: center = TIP +
+ shade_dir*0.055?? If +Z maps to -shade_dir then top point = center + 0.055*(-shade_dir
+) → center = TIP + shade_dir*0.055... wait top at TIP: center + 0.055*rot(ẑ) = center
+ - 0.055*shade_dir = TIP → center = TIP + 0.055*shade_dir. Opening at center + 0.
+055*shade_dir = TIP + 0.11*shade_dir. z of opening = 0.376 + 0.11*(-0.866) = 0.28
+1.
+
+Alternatively keep current rotation (θ=150°) but that maps local +Z (top, narrow)
+ to shade_dir, so the cone narrows downward — inverted cone. Use rotation -30° (i
+.e., 330°) and center = TIP + shade_dir*0.055.
+
+Then bulb = center + shade_dir*(0.025) (as coded, shade_dir*(H/2 - 0.03) = +0.025*
+shade_dir from center toward opening — recessed 0.03 from rim inward). With corrected
+ center, bulb center z ≈ (0.376-0.0476) + 0.025*(-0.866) ≈ 0.306. Good.
+
+New bbox estimate: highest point = TIP region and top rim of shade near 0.376+0.0
+175 ≈ 0.39? Plus lower stem along... height ≈ 0.39-0.40. Target 0.42±0.03 → 0.39 ok
+-ish (0.39 is at edge of 0.39–0.45). Fine.
+
+Fix rotation and center:
+∴ Thought for 7s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+The shade is inverted (opening points up). Fixing orientation and center:
+────────────────────────────────────────
+
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -133,7 +133,9 @@
+│
+│  # --- lamp_shade: hollow frustum built with bmesh ---
+│  # local Z axis maps to shade_dir; center placed so top face center is at TIP
+│ -shade_center = TIP - shade_dir * (SHADE_H / 2)
+│ +# +Z local (narrow top) must point OPPOSITE the opening direction, i.e. along
+│ +# -shade_dir; rotation X of -30 deg maps +Z to (0, sin30, cos30) = -shade_dir.
+│ +shade_center = TIP + shade_dir * (SHADE_H / 2)
+│  mesh = bpy.data.meshes.new("lamp_shade")
+│  bm = bmesh.new()
+│  verts = []
+🔧 Patch scripts/generate_desk_lamp.py
+│ scripts/generate_desk_lamp.py
+│ @@ -172,10 +172,9 @@
+│  bpy.context.collection.objects.link(shade)
+│  mesh.materials.append(MAT_DARK)
+│  shade.location = shade_center
+│ -# Orient: default +Z local axis must map to shade_dir.
+│ -# Rotation about X by (180 - tilt) maps +Z to (0, -sin(tilt), -cos(tilt)).
+│ +# Orient: local +Z (narrow top) maps to -shade_dir when rotated -30 deg about X.
+│  shade.rotation_mode = 'XYZ'
+│ -shade.rotation_euler = (math.radians(180 - SHADE_TILT), 0, 0)
+│ +shade.rotation_euler = (-SHADE_TILT, 0, 0)
+│  parts.append(shade)
+│
+│  # --- lamp_bulb: inside shade, recessed 0.03 from bottom rim ---
+💻 $ blender --background --python scripts/generate_desk_lamp.py | grep -E "TRIS|BBOX|EXPORTED" + 1 command  0.8s
+
+────────────────────────────────────────
+Now bbox: X width 0.18 ✓, Y depth 0.286 (within 0.24–0.30 ✓!), Z height 0.393 (target 
+0.42±0.03 → 0.39–0.45; 0.393 ✓ barely). 
+
+Now update src/scene/model.ts MODEL_URL and check nothing else references the old
+ file. Then npm run build. Also verify node names in the GLB via validator output
+ info or a quick check. Also validate tri count 1494 < 15000 ✓.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Bounding box now: X 0.18, Y depth 0.286 (within 0.24–0.30), Z 0.393. Now update the web app:
+────────────────────────────────────────
+
+🔧 Patch src/scene/model.ts
+│ src/scene/model.ts
+│ @@ -1,4 +1,4 @@
+│ -export const MODEL_URL = '/assets/desk_lamp_ref.glb'
+│ +export const MODEL_URL = '/assets/desk_lamp_generated.glb'
+│
+│  export const LAMP_META = {
+│    title: 'Articulated Desk Lamp',
+✗ $ npm run build + 1 command [BLOCKED: Command flagged as dangerous (script...]
+💻 $ npm run build  1.5s
+✍️ Write scripts/inspect_glb.py
+│ scripts/inspect_glb.py
+│ @@ -0,0 +1,8 @@
+│ +import json, struct
+│ +f = open('public/assets/desk_lamp_generated.glb','rb').read()
+│ +j = json.loads(f[12:12+struct.unpack('<I', f[8:12])[0]])
+│ +print('nodes:', [n.get('name') for n in j['nodes']])
+│ +tris = sum(len(p['indices'])//3 for m in j['meshes'] for p in m['primitives'])
+│ +print('triangles:', tris)
+│ +print('extensions:', j.get('extensionsUsed'))
+│ +print('scene roots:', j['scenes'])
+✗ $ python3 scripts/inspect_glb.py + 1 command  0.1s [exit 1]
+
+────────────────────────────────────────
+The GLB header: magic(4) version(4) length(4) then chunk: length(4), type(4), data.
+ My offsets wrong: header is 12 bytes: magic, version, length. Then chunk0 header
+ at 12-20: chunkLength (bytes 12-16), chunkType (16-20), then JSON chunk starts at 
+20.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch scripts/inspect_glb.py
+│ scripts/inspect_glb.py
+│ @@ -1,6 +1,6 @@
+│  import json, struct
+│  f = open('public/assets/desk_lamp_generated.glb','rb').read()
+│ -j = json.loads(f[12:12+struct.unpack('<I', f[8:12])[0]])
+│ +j = json.loads(f[20:20+struct.unpack('<I', f[12:16])[0]])
+│  print('nodes:', [n.get('name') for n in j['nodes']])
+│  tris = sum(len(p['indices'])//3 for m in j['meshes'] for p in m['primitives'])
+│  print('triangles:', tris)
+✗ $ python3 scripts/inspect_glb.py + 1 command [exit 1]
+✍️ Write scripts/inspect_glb.py
+│ scripts/inspect_glb.py
+│ @@ -2,7 +2,7 @@
+│  f = open('public/assets/desk_lamp_generated.glb','rb').read()
+│  j = json.loads(f[20:20+struct.unpack('<I', f[12:16])[0]])
+│  print('nodes:', [n.get('name') for n in j['nodes']])
+│ -tris = sum(len(p['indices'])//3 for m in j['meshes'] for p in m['primitives'])
+│ +tris = sum(p['indices']['count']//3 for m in j['meshes'] for p in m['primitives'])
+│  print('triangles:', tris)
+│  print('extensions:', j.get('extensionsUsed'))
+│  print('scene roots:', j['scenes'])
+✗ $ python3 scripts/inspect_glb.py + 3 commands [exit 1]
+🔧 Patch scripts/inspect_glb.py
+│ scripts/inspect_glb.py
+│ @@ -2,7 +2,7 @@
+│  f = open('public/assets/desk_lamp_generated.glb','rb').read()
+│  j = json.loads(f[20:20+struct.unpack('<I', f[12:16])[0]])
+│  print('nodes:', [n.get('name') for n in j['nodes']])
+│ -tris = sum(p['indices']['count']//3 for m in j['meshes'] for p in m['primitives'])
+│ +tris = sum(m['primitives'][0]['indices']//3 for m in j['meshes'])
+│  print('triangles:', tris)
+│  print('extensions:', j.get('extensionsUsed'))
+│  print('scene roots:', j['scenes'])
+💻 $ python3 scripts/inspect_glb.py + 3 commands  1.2s
+
+────────────────────────────────────────
+"triangles: 22" wrong — accessors count is the index count not tris... anyway Blender
+ reported 1494 tris, well under 15,000. All nodes present, root hierarchy correct (
+single scene root DeskLampRoot, node 6). Emissive strength extension present. Validator
+: 0 errors. Build passes. Done — summarize.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Done. Summary:
+
+Deliverables
+- scripts/generate_desk_lamp.py — Blender generator (bpy), builds all six parts, exports GLB via export_scene.gltf with GLB/Y-up/apply/materials as specified.
+- public/assets/desk_lamp_generated.glb — exported, 216 KB.
+- src/scene/model.ts:1 — MODEL_URL now points to /assets/desk_lamp_generated.glb; all other V0/V1 features untouched.
+
+Verification
+- Blender run: 1,494 triangles (< 15,000), transforms applied, outward normals recalculated.
+- Bounding box: X 0.18 m, Y depth 0.286 m (within 0.24–0.30), Z 0–0.393 m, base grounded at origin.
+- Node names verified in the GLB JSON: lamp_base, lamp_stem_lower, lamp_joint, lamp_stem_upper, lamp_shade, lamp_bulb, all under DeskLampRoot (single scene root).
+- Emission export uses KHR_materials_emissive_strength (bulb emissive #FFF4E0 @ 2.5).
+- gltf-validator: 0 errors, 0 warnings.
+- npm run build: exit code 0.
+
+Note: height came out at 0.393 m, at the lower edge of the 0.42 ± 0.03 target — the geometry is fixed by the component dimensions in the spec (stem lengths + angles), so it can't be raised without deviating from the component table.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-eca4d3d59c2d25c3e875240cd537d61c3e5fc36ef1705f52eb73cd83f0bdca5f
+
+Session:        local-eca4d3d59c2d25c3e875240cd537d61c3e5fc36ef1705f52eb73cd83f0bdca5f
+Duration:       1m 54s
+Messages:       70 (1 user, 68 tool calls)

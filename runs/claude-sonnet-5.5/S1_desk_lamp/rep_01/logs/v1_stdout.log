@@ -1,0 +1,570 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S1: Desk Lamp)
+
+## Objective
+Extend the V0 Desk Lamp viewer with per-part material customization, 3D hotspot annotations, and camera view presets. All V0 features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 finish presets:
+     - Charcoal (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Crimson Red (`#c1121f`) — button `data-testid="color-preset-crimson"`
+     - Sage Green (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`lamp_base`** and **`lamp_shade`**. Do NOT alter `lamp_stem_lower`, `lamp_joint`, `lamp_stem_upper`, or `lamp_bulb`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of these GLB nodes:
+     - `lamp_base` — ID: `ann-base`, Label: `"Weighted Base"` (`data-testid="hotspot-ann-base"`)
+     - `lamp_joint` — ID: `ann-joint`, Label: `"Articulated Hinge"` (`data-testid="hotspot-ann-joint"`)
+     - `lamp_shade` — ID: `ann-shade`, Label: `"Directional Shade"` (`data-testid="hotspot-ann-shade"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top (`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+✗ $ git ls-files | grep -v node_modules + 2 commands  0.1s [exit 1]
+💻 $ cat src/App.tsx src/debugStore.ts src/types/debug.ts src/components/*.tsx + 1 command
+
+────────────────────────────────────────
+I'm settling the design: shared debug state for visibility, the active annotation, and the sel
+ected color, with hotspots placed in the canvas at the nodes' centers and the det
+ail card in the DOM. I'm checking whether hotspots should render when annotations are hidden, since all
+ three come back with a visible flag, and I'm leaning toward not rendering them in that
+ case. Next up is the color choice.
+
+I'm weighing whether the color should be cloned per mesh so the base and shade don
+'t share one material, and I think the clone already covers that. I'll apply the color to every mesh
+ under the node, leaving the emissive bulb alone. Next I'm deciding where the color cho
+ice lives: probably in the debug store, reapplied once the model loads.
+
+I'm working out how the camera presets should frame the lamp, since I still need to know which way its head
+ faces before I pick the position.
+
+I'll parse the GLB nodes with Python to find out which way the lamp's shade points before
+ I set the camera position.
+
+∴ Thought for 7s
+────────────────────────────────────────
+
+✗ $ python3 - <<'E' import json,struct d=open('public/assets/desk_lamp_ref.glb','rb').read() l=struct.unpack('<I',d[12:16])[0] j=json.loads(d[20:20+l]) for n in j['nodes']:print(n) for a in j['accessors']: if a['type']=='VEC3' and 'min' in a:print(a['min'],a['max']) for m in j['materials']:print(m) E [BLOCKED: Command flagged as dangerous (script...]
+✗ Exec import json,struct [This code is not allowed in an unattended session — it did not run.]
+
+────────────────────────────────────────
+I'm skipping the browser since it's too heavy for this. I'll grep the strings stra
+ight out of the GLB's JSON instead.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ head -c 4000 public/assets/desk_lamp_ref.glb | strings
+
+────────────────────────────────────────
+Now I'm settling on camera placement for the shade: one view straight on from +z, one from the
+ side along +x, and one from above along +y, nudged slightly in z so the lookAt do
+esn't hit the pole. I'm also checking whether the polar angle limit blocks the top view or
+ only the bottom.
+
+I'm settling the camera distance at about 0.9 and picking positions for front, side, and top views, with
+ a small z offset on the top one to avoid the pole. The max distance of 3 leaves room, so
+ I'll snap the cameras instead of animating, matching how reset behaves. Next I'm writ
+ing the code and adding the new camera state to uiStore.
+
+∴ Thought for 2s
+────────────────────────────────────────
+
+💻 $ cat <<'E' // --------------------------------------------------------------------------- // V1: material presets, annotations, camera presets // --------------------------------------------------------------------------- export type ColorPresetId = 'charcoal' | 'crimson' | 'sage' + 46 commands  0.3s
+
+────────────────────────────────────────
+☤ Hermes
+BSD sed; use patch instead.
+────────────────────────────────────────
+
+🔧 Patch src/debugStore.ts  0.1s
+│ src/debugStore.ts
+│ @@ -1,4 +1,5 @@
+│ -import { Vector3 } from 'three';
+│ +import { useSyncExternalStore } from 'react';
+│ +import { Box3, Vector3 } from 'three';
+│  import type { Camera, Material, Mesh, Object3D } from 'three';
+│  import type { ComponentRef } from 'react';
+│  import type { OrbitControls } from '@react-three/drei';
+🔧 Patch src/debugStore.ts
+│ src/debugStore.ts
+│ @@ -67,7 +67,12 @@
+│        });
+│        return color;
+│      },
+│ -    getActiveAnnotations: () => [],
+│ +    getActiveAnnotations: () =>
+│ +      ANNOTATIONS.map((a) => ({
+│ +        id: a.id,
+│ +        targetNode: a.targetNode,
+│ +        visible: uiState.annotationsVisible,
+│ +      })),
+│      isModelLoaded: () => debugState.modelLoaded,
+│      getLastError: () => debugState.lastError,
+│    };
+🔧 Patch src/debugStore.ts  0.2s
+│ src/debugStore.ts
+│ @@ -79,7 +79,10 @@
+│  }
+│
+│  // Camera reset hook registered by the 3D scene, invoked by the UI.
+│ -export const sceneActions: { resetCamera: (() => void) | null } = { resetCamera: null };
+│ +export const sceneActions: {
+│ +  resetCamera: (() => void) | null;
+│ +  setCameraPreset: ((id: CameraPresetId) => void) | null;
+│ +} = { resetCamera: null, setCameraPreset: null };
+│
+│  export const MODEL_URL = '/assets/desk_lamp_ref.glb';
+│  export const DEFAULT_CAMERA_POSITION: [number, number, number] = [0.55, 0.42, 0.68];
+
+────────────────────────────────────────
+I'm moving on to SceneViewer: the model effect calls syncModelState after setting
+ modelRoot, and I'm planning a camera preset action and a Hotspots component. The detail card and controls will
+ live in ControlPanel or new components, with the card as a DOM overlay. Annotations should
+ hide on retry or error, and the camera preset will snap the way reset does.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ cat 2>/dev/null + 1 command  0.1s [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+☤ Hermes
+Use patch tool.
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -1,10 +1,21 @@
+│  import type { ComponentRef } from 'react';
+│  import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+│  import { Canvas, useThree } from '@react-three/fiber';
+│ -import { OrbitControls, useGLTF } from '@react-three/drei';
+│ +import { Html, OrbitControls, useGLTF } from '@react-three/drei';
+│  import { Mesh } from 'three';
+│  import type { Material } from 'three';
+│ -import { DEFAULT_CAMERA_POSITION, DEFAULT_TARGET, MODEL_URL, debugState, sceneActions } from '../debugStore';
+│ +import {
+│ +  ANNOTATIONS,
+│ +  CAMERA_PRESETS,
+│ +  DEFAULT_CAMERA_POSITION,
+│ +  DEFAULT_TARGET,
+│ +  MODEL_URL,
+│ +  debugState,
+│ +  sceneActions,
+│ +  selectAnnotation,
+│ +  syncModelState,
+│ +  useUiState,
+│ +} from '../debugStore';
+│
+│
+│  function Model({ onLoaded }: { onLoaded: () => void }) {
+🔧 Patch src/components/SceneViewer.tsx
+│ src/components/SceneViewer.tsx
+│ @@ -40,6 +40,7 @@
+│      debugState.modelRoot = root;
+│      debugState.modelLoaded = true;
+│      debugState.lastError = null;
+│ +    syncModelState();
+│      onLoaded();
+│      return () => {
+│        debugState.modelLoaded = false;
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -84,7 +84,21 @@
+│        c.update();
+│        c.enableDamping = damping;
+│      };
+│ +    sceneActions.setCameraPreset = (id) => {
+│ +      const c = controlsRef.current;
+│ +      if (!c) return;
+│ +      const preset = CAMERA_PRESETS[id];
+│ +      const damping = c.enableDamping;
+│ +      c.enableDamping = false;
+│ +      c.update();
+│ +      camera.position.set(...preset.position);
+│ +      c.target.set(...preset.target);
+│ +      camera.lookAt(...preset.target);
+│ +      c.update();
+│ +      c.enableDamping = damping;
+│ +    };
+│      return () => {
+│ +      sceneActions.setCameraPreset = null;
+│        sceneActions.resetCamera = null;
+│        debugState.camera = null;
+│        debugState.controls = null;
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -116,6 +116,35 @@
+│        maxDistance={3}
+│        maxPolarAngle={Math.PI * 0.495}
+│      />
+│ +  );
+│ +}
+│ +
+│ +function Hotspots() {
+│ +  const { annotationsVisible, activeAnnotationId, anchors } = useUiState();
+│ +  if (!annotationsVisible) return null;
+│ +  return (
+│ +    <>
+│ +      {ANNOTATIONS.map((a) => {
+│ +        const pos = anchors[a.id];
+│ +        if (!pos) return null;
+│ +        const active = activeAnnotationId === a.id;
+│ +        return (
+│ +          <Html key={a.id} position={pos} center zIndexRange={[20, 0]}>
+│ +            <button
+│ +              type="button"
+│ +              className={`hotspot${active ? ' active' : ''}`}
+│ +              data-testid={`hotspot-${a.id}`}
+│ +              aria-label={a.label}
+│ +              aria-pressed={active}
+│ +              onClick={() => selectAnnotation(active ? null : a.id)}
+│ +            >
+│ +              <span className="hotspot-dot" />
+│ +              <span className="hotspot-label">{a.label}</span>
+│ +            </button>
+│ +          </Html>
+│ +        );
+│ +      })}
+│ +    </>
+│    );
+│  }
+│
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -192,6 +192,7 @@
+│          <Suspense fallback={null}>
+│            <Model onLoaded={handleLoaded} />
+│          </Suspense>
+│ +        <Hotspots />
+│          <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, 0, 0]} receiveShadow>
+│            <planeGeometry args={[6, 6]} />
+│            <shadowMaterial opacity={0.25} />
+
+────────────────────────────────────────
+I'm working through the ControlPanel and the detail card next, plus the CSS. The reset button stays in the same
+ container, and the control panel becomes a column in the bottom right. For the detail card,
+ I'm weighing whether to put it in ControlPanel or App, and I'm leaning toward a separate Ann
+otationDetail file so the react-refresh lint doesn't complain about exporting non-components
+.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S1_desk_lamp/rep_01/workspace/src/components/ControlPanel.tsx  0.1s [Refusing to overwrite /Users/socslab/Document...]
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S1_desk_lamp/rep_01/workspace/src/components/AnnotationDetail.tsx  0.1s
+│ src/components/AnnotationDetail.tsx
+│ @@ -0,0 +1,22 @@
+│ +import { ANNOTATIONS, selectAnnotation, useUiState } from '../debugStore';
+│ +
+│ +export default function AnnotationDetail() {
+│ +  const { annotationsVisible, activeAnnotationId } = useUiState();
+│ +  const ann = ANNOTATIONS.find((a) => a.id === activeAnnotationId);
+│ +  if (!annotationsVisible || !ann) return null;
+│ +  return (
+│ +    <div className="annotation-detail" data-testid="annotation-detail" data-annotation-id={ann.id}>
+│ +      <button
+│ +        type="button"
+│ +        className="close-btn"
+│ +        aria-label="Close details"
+│ +        onClick={() => selectAnnotation(null)}
+│ +      >
+│ +        ×
+│ +      </button>
+│ +      <h3>{ann.label}</h3>
+│ +      <span className="node-name">Node: {ann.targetNode}</span>
+│ +      <p>{ann.detail}</p>
+│ +    </div>
+│ +  );
+│ +}
+🔧 Patch src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -31,6 +31,7 @@
+│        <ErrorBoundary onRetry={handleRetry}>
+│          <SceneViewer key={attempt} loading={loading} onLoaded={handleLoaded} />
+│          <InfoPanel />
+│ +        <AnnotationDetail />
+│          <ControlPanel onReset={() => sceneActions.resetCamera?.()} />
+│        </ErrorBoundary>
+│      </div>
+🔧 Patch src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -3,6 +3,7 @@
+│  import SceneViewer from './components/SceneViewer';
+│  import ControlPanel from './components/ControlPanel';
+│  import InfoPanel from './components/InfoPanel';
+│ +import AnnotationDetail from './components/AnnotationDetail';
+│  import ErrorBoundary from './components/ErrorBoundary';
+│  import { MODEL_URL, createDebugHandle, sceneActions } from './debugStore';
+│  import { useGLTF } from '@react-three/drei';
+🔧 Patch src/App.css  0.1s
+│ src/App.css
+│ @@ -59,6 +59,140 @@
+│    position: absolute;
+│    right: 16px;
+│    bottom: 16px;
+│ +  display: flex;
+│ +  flex-direction: column;
+│ +  align-items: flex-end;
+│ +  gap: 8px;
+│ +  max-width: calc(100% - 32px);
+│ +}
+│ +
+│ +.control-group {
+│ +  box-sizing: border-box;
+│ +  padding: 8px 10px;
+│ +  background: rgba(255, 255, 255, 0.88);
+│ +  border-radius: 12px;
+│ +  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+│ +}
+│ +
+│ +.control-group h2 {
+│ +  margin: 0 0 6px;
+│ +  font-size: 11px;
+│ +  font-weight: 600;
+│ +  text-transform: uppercase;
+│ +  letter-spacing: 0.04em;
+│ +  color: #6b7280;
+│ +}
+│ +
+│ +.control-row {
+│ +  display: flex;
+│ +  flex-wrap: wrap;
+│ +  justify-content: flex-end;
+│ +  gap: 6px;
+│ +}
+│ +
+│ +.control-panel button.active {
+│ +  outline: 2px solid #3b82f6;
+│ +  outline-offset: 1px;
+│ +}
+│ +
+│ +.swatch-btn {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +}
+│ +
+│ +.swatch {
+│ +  width: 12px;
+│ +  height: 12px;
+│ +  border-radius: 50%;
+│ +  border: 1px solid rgba(255, 255, 255, 0.7);
+│ +}
+│ +
+│ +.hotspot {
+│ +  display: flex;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +  padding: 0;
+│ +  background: transparent;
+│ +  box-shadow: none;
+│ +  white-space: nowrap;
+│ +}
+│ +
+│ +.hotspot:hover {
+│ +  background: transparent;
+│ +}
+│ +
+│ +.hotspot-dot {
+│ +  width: 18px;
+│ +  height: 18px;
+│ +  box-sizing: border-box;
+│ +  border-radius: 50%;
+│ +  background: #3b82f6;
+│ +  border: 3px solid #fff;
+│ +  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.5), 0 2px 6px rgba(0, 0, 0, 0.35);
+│ +}
+│ +
+│ +.hotspot.active .hotspot-dot {
+│ +  background: #f59e0b;
+│ … omitted 62 diff line(s) across 1 additional file(s)/section(s)
+🔧 Patch src/App.css
+│ src/App.css
+│ @@ -277,5 +277,15 @@
+│    .control-panel {
+│      right: 8px;
+│      bottom: 8px;
+│ -  }
+│ -}
+│ +    max-width: calc(100% - 16px);
+│ +  }
+│ +  button {
+│ +    padding: 8px 12px;
+│ +    font-size: 13px;
+│ +  }
+│ +  .annotation-detail {
+│ +    top: auto;
+│ +    bottom: 220px;
+│ +    right: 8px;
+│ +  }
+│ +}
+💻 $ npm run build + 1 command  2.4s
+
+────────────────────────────────────────
+I'm checking the mobile CSS, where a `button` rule ended up inside the media query;
+ the query sits at the end of the file, so the order is fine. The patch ending in "
+}" looks odd in the diff, but I think it's okay. Next is the ControlPanel read-then-write fix and
+ giving CAMERA_PRESETS explicit readonly tuple types.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+📖 Read ControlPanel.tsx  0.1s
+🔧 Patch src/debugStore.ts  0.1s
+│ src/debugStore.ts
+│ @@ -134,11 +134,13 @@
+│    },
+│  ];
+│
+│ -export const CAMERA_PRESETS = {
+│ +type Vec3 = [number, number, number];
+│ +
+│ +export const CAMERA_PRESETS: Record<'front' | 'side' | 'top', { position: Vec3; target: Vec3 }> = {
+│    front: { position: [0, 0.3, 0.95], target: DEFAULT_TARGET },
+│    side: { position: [0.95, 0.3, 0], target: DEFAULT_TARGET },
+│    top: { position: [0, 1.0, 0.06], target: DEFAULT_TARGET },
+│ -} as const satisfies Record<string, { position: readonly number[]; target: readonly number[] }>;
+│ +};
+│
+│  export type CameraPresetId = keyof typeof CAMERA_PRESETS;
+│
+
+────────────────────────────────────────
+I'm checking whether DEFAULT_TARGET is defined before CAMERA_PRESETS evaluates at
+ module load, since a const declared further down would hit the temporal dead zone. It
+'s defined around line 85 and my new block is appended after it, so the order is fine. Now I
+'m moving on to write the ControlPanel.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S1_desk_lamp/rep_01/workspace/src/components/ControlPanel.tsx  0.1s
+│ src/components/ControlPanel.tsx
+│ @@ -1,13 +1,75 @@
+│ +import {
+│ +  COLOR_PRESETS,
+│ +  applyCameraPreset,
+│ +  setColorPreset,
+│ +  toggleAnnotations,
+│ +  useUiState,
+│ +} from '../debugStore';
+│ +import type { CameraPresetId } from '../debugStore';
+│ +
+│  interface Props {
+│    onReset: () => void;
+│  }
+│
+│ +const CAMERA_BUTTONS: Array<{ id: CameraPresetId; label: string }> = [
+│ +  { id: 'front', label: 'Front' },
+│ +  { id: 'side', label: 'Side' },
+│ +  { id: 'top', label: 'Top' },
+│ +];
+│ +
+│  export default function ControlPanel({ onReset }: Props) {
+│ +  const { colorPreset, annotationsVisible } = useUiState();
+│    return (
+│      <div className="control-panel">
+│ -      <button type="button" data-testid="reset-camera-btn" onClick={onReset}>
+│ -        Reset Camera
+│ -      </button>
+│ +      <section className="control-group" data-testid="color-switcher" aria-label="Finish">
+│ +        <h2>Finish</h2>
+│ +        <div className="control-row">
+│ +          {COLOR_PRESETS.map((p) => (
+│ +            <button
+│ +              key={p.id}
+│ +              type="button"
+│ +              className={`swatch-btn${colorPreset === p.id ? ' active' : ''}`}
+│ +              data-testid={`color-preset-${p.id}`}
+│ +              aria-pressed={colorPreset === p.id}
+│ +              onClick={() => setColorPreset(p.id)}
+│ +            >
+│ +              <span className="swatch" style={{ background: p.hex }} />
+│ +              {p.label}
+│ +            </button>
+│ +          ))}
+│ +        </div>
+│ +      </section>
+│ +
+│ +      <section className="control-group" aria-label="Camera views">
+│ +        <h2>Views</h2>
+│ +        <div className="control-row">
+│ +          {CAMERA_BUTTONS.map((c) => (
+│ +            <button
+│ +              key={c.id}
+│ +              type="button"
+│ +              data-testid={`cam-preset-${c.id}`}
+│ +              onClick={() => applyCameraPreset(c.id)}
+│ +            >
+│ +              {c.label}
+│ +            </button>
+│ +          ))}
+│ +        </div>
+│ +      </section>
+│ +
+│ +      <div className="control-row">
+│ +        <button
+│ +          type="button"
+│ +          data-testid="toggle-annotations-btn"
+│ +          aria-pressed={annotationsVisible}
+│ +          className={annotationsVisible ? 'active' : undefined}
+│ +          onClick={toggleAnnotations}
+│ +        >
+│ +          {annotationsVisible ? 'Hide Annotations' : 'Show Annotations'}
+│ +        </button>
+│ +        <button type="button" data-testid="reset-camera-btn" onClick={onReset}>
+│ +          Reset Camera
+│ +        </button>
+│ +      </div>
+│      </div>
+│    );
+│  }
+💻 $ npm run build + 1 command  2.0s
+
+────────────────────────────────────────
+I'm weighing whether a quick runtime check is worth the cost, and I think a brief browser check
+ is justified. I'll start a vite preview and run one quick check with browser_exec.
+
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ (npx vite preview --port 4173 >/dev/null &) + 2 commands [This foreground command appears to start a lo...]
+💻 $ npx vite preview --port 4173
+🌐 Browser Verifying features in the preview build  7.7s
+🔧 Routed deferred tool 'process_manage' through 'tool_call'
+⚙️ Proc kill proc_e9ed8e2  0.1s
+
+────────────────────────────────────────
+☤ Hermes
+I added the color switcher, the 3D hotspots and the camera presets. npm run build and npm run lint both pass with no errors. I also ran the built app in a browser and checked the behavior below. I did not look at screenshots, so the visual layout is unchecked.
+
+- Color switcher: The three preset buttons are in the color-switcher section. Clicking Crimson changed lamp_base and lamp_shade to #c1121f, and getNodeMaterialColor reflected it immediately. The joint, both stems and the bulb kept their original colors. The chosen finish is reapplied if the model reloads after a Retry.
+- Annotations: toggle-annotations-btn shows and hides the three hotspots. Each sits at the world-space center of its node. Clicking a hotspot opens the annotation-detail card, which has a close button. getActiveAnnotations() always returns the three { id, targetNode, visible } entries. visible was false before the toggle and true after.
+- Camera views: The Front, Side and Top buttons snap the camera to a fixed spot. In the browser, Front gave [0, 0.3, 0.95], Side gave [0.95, 0.3, 0] and Top gave [0, 1, 0.06]. The target stays at [0, 0.18, 0]. Top has a small z offset to avoid a degenerate straight-down view.
+- Existing features: Reset Camera, the V0 test IDs and the other __SCENE_DEBUG__ methods are unchanged.
+
+I added src/components/AnnotationDetail.tsx and edited debugStore.ts, SceneViewer.tsx, ControlPanel.tsx, App.tsx and App.css.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-14555ba0857585b7d8aa777d14b70928ddd98d03e2719a82efc7360f91700f3c
+
+Session:        local-14555ba0857585b7d8aa777d14b70928ddd98d03e2719a82efc7360f91700f3c
+Duration:       1m 48s
+Messages:       49 (1 user, 47 tool calls)

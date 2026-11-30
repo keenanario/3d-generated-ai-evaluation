@@ -1,0 +1,719 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S2: Office Chair)
+
+## Objective
+Extend the V0 Office Chair viewer with per-part fabric color customization, 3D hotspot annotations, and camera view presets. All V0 features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 fabric finish presets:
+     - Charcoal Fabric (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Crimson Fabric (`#c1121f`) — button `data-testid="color-preset-crimson"`
+     - Sage Fabric (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`chair_seat`** and **`chair_backrest`**. Do NOT alter `chair_base`, `chair_cylinder`, `chair_armrest_left`, or `chair_armrest_right`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of these GLB nodes:
+     - `chair_seat` — ID: `ann-seat`, Label: `"Contoured Seat"` (`data-testid="hotspot-ann-seat"`)
+     - `chair_backrest` — ID: `ann-backrest`, Label: `"Lumbar Backrest"` (`data-testid="hotspot-ann-backrest"`)
+     - `chair_base` — ID: `ann-base`, Label: `"5-Star Caster Base"` (`data-testid="hotspot-ann-base"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top (`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+
+────────────────────────────────────────
+Let me look at the workspace.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ ls -la + 2 commands  0.1s
+💻 $ cat src/App.tsx src/types/debug.ts src/debug/sceneDebug.ts src/objectInfo.ts index.html + 1 command
+💻 $ cat src/components/SceneViewer.tsx src/components/ControlPanel.tsx src/App.css
+
+────────────────────────────────────────
+Plan:
+
+1. sceneDebug: extend with annotation registry (`annotations` state) and shared mutable store
+ for material colors / camera presets. Add `moveCameraTo(preset)` helper; update `
+getActiveAnnotations` to return actual annotation states.
+2. ControlPanel: add color switcher section, annotations toggle, camera presets.
+3. Hotspots: use drei `Html` components anchored at node world centers, rendered inside
+ Canvas; visibility controlled by state; clicking shows detail card.
+
+Simplest: manage annotations state in App or a module store. I'll put annotation definitions
+ in a module, plus sceneState.annotations list. Hotspot positions computed from object
+ nodes. Render hotspots inside SceneViewer (needs object). Detail card in DOM overlay.
+
+Design:
+
+- `src/annotations.ts`: ANNOTATION_DEFS with id, targetNode, label, description.
+- sceneState gains `annotations: {id, targetNode, visible}[]` — set when object loaded or
+ just static defs. getActiveAnnotations returns those (visible reflects toggle). When hidden, visible
+=false for all. When shown, visible=true.
+- Color switcher: function `applyFabricColor(hex)` updates materials of chair_seat and chair_back
+rest via scene.getObjectByName, set color. getNodeMaterialColor already reads color,
+ so it reflects automatically.
+- Camera presets: add `moveCameraTo(position, target)` to sceneDebug; presets Front [
+0,0.9,2.6] target [0,0.5,0]; Side [2.6,0.9,0]; Top [0,3.2,0.01] target [0,0.5,0].
+
+ControlPanel needs to trigger re-render of hotspots and detail card — put UI state in App?
+ Simpler: create a React context or just lift state to App and pass props to SceneViewer and ControlPanel.
+ App holds `annotationsVisible`, `selectedAnnotation` state.
+
+Hotspot component inside Canvas: for each annotation def, compute world center of node (
+useMemo on object), render drei `<Html>` with a button, position at center + small offset. Html
+ renders DOM, giving data-testid reachable. Clicking sets selectedAnnotation; detail card is
+ a DOM overlay rendered by App/ControlPanel.
+
+Toggle button lives in ControlPanel; state lifted to App. ControlPanel props: annotationsVisible,
+ onToggleAnnotations, selectedAnnotation, onCloseAnnotation.
+
+Color switcher: applyFabricColor mutates three.js objects directly — no React state needed except
+ maybe active preset highlight; keep local state in ControlPanel.
+
+Let me write code.
+
+Annotation visibility: hotspot Html rendered only when annotationsVisible true. scene
+State.annotations visible flag sync.
+
+getActiveAnnotations: return defs mapped with visible = annotationsVisible && model loaded
+? Spec: "accurately reflect {id, targetNode, visible}[]". I'll set sceneState.annotationsVisible
+ and return defs with that visible value.
+
+Now edit files.
+∴ Thought for 6s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+All context gathered. Now implementing: annotation defs, camera preset helper, color switcher, hotspot rendering, and ControlPanel UI.
+────────────────────────────────────────
+
+✍️ Write src/annotations.ts
+│ src/annotations.ts
+│ @@ -0,0 +1,31 @@
+│ +export interface AnnotationDef {
+│ +  id: string
+│ +  targetNode: string
+│ +  label: string
+│ +  description: string
+│ +}
+│ +
+│ +/** 3D hotspot annotations anchored to named GLB nodes. */
+│ +export const ANNOTATION_DEFS: AnnotationDef[] = [
+│ +  {
+│ +    id: 'ann-seat',
+│ +    targetNode: 'chair_seat',
+│ +    label: 'Contoured Seat',
+│ +    description:
+│ +      'A waterfall-edged padded seat that relieves pressure behind the knees, upholstered in breathable fabric over molded foam.',
+│ +  },
+│ +  {
+│ +    id: 'ann-backrest',
+│ +    targetNode: 'chair_backrest',
+│ +    label: 'Lumbar Backrest',
+│ +    description:
+│ +      'Ergonomic backrest with integrated lumbar support that follows the natural curve of the spine and encourages upright posture.',
+│ +  },
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'chair_base',
+│ +    label: '5-Star Caster Base',
+│ +    description:
+│ +      'A five-star nylon base with twin-wheel casters, providing stable support and smooth gliding across carpets and hard floors.',
+│ +  },
+│ +]
+
+────────────────────────────────────────
+☤ Hermes
+Now extend sceneDebug with annotations visibility, camera preset movement, and the fabric color helper:
+────────────────────────────────────────
+
+🔧 Patch src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -1,5 +1,6 @@
+│  import * as THREE from 'three'
+│  import type { SceneDebugHandle } from '../types/debug'
+│ +import { ANNOTATION_DEFS } from '../annotations'
+│
+│  interface ControlsInternals {
+│    sphericalDelta?: { set: (x: number, y: number, z: number) => void }
+🔧 Patch src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -17,6 +17,8 @@
+│    scene: THREE.Object3D | null
+│    modelLoaded: boolean
+│    lastError: string | null
+│ +  /** Whether 3D hotspot annotations are currently shown. */
+│ +  annotationsVisible: boolean
+│  }
+│
+│  export const sceneState: MutableSceneState = {
+│ @@ -25,6 +27,7 @@
+│    scene: null,
+│    modelLoaded: false,
+│    lastError: null,
+│ +  annotationsVisible: false,
+│  }
+│
+│  export function clearLoadedScene() {
+
+────────────────────────────────────────
+Now add: setAnnotationsVisible, moveCameraTo, applyFabricColor, and fix getActiveAnnotations.
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -81,6 +81,63 @@
+│    }
+│  }
+│
+│ +/**
+│ + * Moves the camera and OrbitControls target to the given framing.
+│ + * Reuses the same damping-clearing logic as resetCameraToDefault.
+│ + */
+│ +export function moveCameraTo(
+│ +  position: Vec3Tuple,
+│ +  target: Vec3Tuple = DEFAULT_TARGET,
+│ +): void {
+│ +  const { camera, controls } = sceneState
+│ +  if (!camera) return
+│ +  controls?.update()
+│ +  const internals = controls as unknown as ControlsInternals | null
+│ +  internals?.sphericalDelta?.set(0, 0, 0)
+│ +  internals?.panOffset?.set(0, 0, 0)
+│ +  camera.position.set(...position)
+│ +  camera.lookAt(...target)
+│ +  if (controls) {
+│ +    controls.target.set(...target)
+│ +    controls.update()
+│ +  }
+│ +}
+│ +
+│ +/** Camera view presets: distinct unobstructed viewpoints on the chair. */
+│ +export const CAMERA_PRESETS: Record<string, Vec3Tuple> = {
+│ +  front: [0, 0.9, 2.6],
+│ +  side: [2.6, 0.9, 0],
+│ +  top: [0, 3.2, 0.35],
+│ +}
+│ +
+│ +/** Nodes whose fabric finish the color presets are allowed to change. */
+│ +export const FABRIC_NODES = ['chair_seat', 'chair_backrest'] as const
+│ +
+│ +/**
+│ + * Applies a fabric color to the seat and backrest meshes only.
+│ + * Returns the list of node names actually updated.
+│ + */
+│ +export function applyFabricColor(hex: string): string[] {
+│ +  const scene = sceneState.scene
+│ +  if (!scene) return []
+│ +  const updated: string[] = []
+│ +  for (const name of FABRIC_NODES) {
+│ +    const node = scene.getObjectByName(name)
+│ +    const material = (node as THREE.Mesh | undefined)?.material as
+│ +      | THREE.Material
+│ +      | THREE.Material[]
+│ +      | undefined
+│ +    if (!material) continue
+│ +    const materials = Array.isArray(material) ? material : [material]
+│ +    for (const mat of materials) {
+│ +      const color = (mat as THREE.MeshStandardMaterial).color
+│ +      if (color) color.set(hex)
+│ +    }
+│ +    updated.push(name)
+│ +  }
+│ +  return updated
+│ +}
+│ +
+│  function materialColorToHex(color: THREE.Color): string {
+│    return `#${color.getHexString()}`
+│  }
+🔧 Patch src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -178,7 +178,12 @@
+│        const color = (primary as THREE.MeshStandardMaterial).color
+│        return color ? materialColorToHex(color) : null
+│      },
+│ -    getActiveAnnotations: () => [],
+│ +    getActiveAnnotations: () =>
+│ +      ANNOTATION_DEFS.map((def) => ({
+│ +        id: def.id,
+│ +        targetNode: def.targetNode,
+│ +        visible: sceneState.annotationsVisible,
+│ +      })),
+│      isModelLoaded: () => sceneState.modelLoaded,
+│      getLastError: () => sceneState.lastError,
+│    }
+
+────────────────────────────────────────
+Now hotspot component in SceneViewer using drei Html. SceneViewer needs props: annotationsVisible, on
+HotspotClick. Then App state and ControlPanel updates.
+
+Check drei Html is available — drei ^10.7.9, yes.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Now the hotspots in SceneViewer (using drei Html):
+────────────────────────────────────────
+
+✗ Write src/components/SceneViewer.tsx [Refusing to overwrite src/components/SceneVie...]
+📖 Read SceneViewer.tsx
+✍️ Write src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -1,8 +1,9 @@
+│ -import { useEffect } from 'react'
+│ +import { useEffect, useMemo } from 'react'
+│  import { Canvas, useThree } from '@react-three/fiber'
+│ -import { OrbitControls } from '@react-three/drei'
+│ +import { Html, OrbitControls } from '@react-three/drei'
+│  import * as THREE from 'three'
+│  import { sceneState } from '../debug/sceneDebug'
+│ +import { ANNOTATION_DEFS, type AnnotationDef } from '../annotations'
+│
+│  interface ControlsLike {
+│    target: THREE.Vector3
+│ @@ -29,11 +30,81 @@
+│    return null
+│  }
+│
+│ +/** Computes the world-space bbox center of a named GLB node. */
+│ +function nodeWorldCenter(
+│ +  object: THREE.Object3D,
+│ +  nodeName: string,
+│ +): THREE.Vector3 | null {
+│ +  const node = object.getObjectByName(nodeName)
+│ +  if (!node) return null
+│ +  const box = new THREE.Box3().setFromObject(node)
+│ +  if (box.isEmpty()) {
+│ +    return node.getWorldPosition(new THREE.Vector3())
+│ +  }
+│ +  return box.getCenter(new THREE.Vector3())
+│ +}
+│ +
+│ +interface HotspotsProps {
+│ +  object: THREE.Object3D
+│ +  visible: boolean
+│ +  onSelect: (def: AnnotationDef) => void
+│ +}
+│ +
+│ +/** 3D hotspot markers anchored to the chair's GLB nodes. */
+│ +function Hotspots({ object, visible, onSelect }: HotspotsProps) {
+│ +  const anchors = useMemo(
+│ +    () =>
+│ +      ANNOTATION_DEFS.map((def) => ({
+│ +        def,
+│ +        position: nodeWorldCenter(object, def.targetNode),
+│ +      })),
+│ +    [object],
+│ +  )
+│ +
+│ +  if (!visible) return null
+│ +
+│ +  return (
+│ +    <>
+│ +      {anchors.map(({ def, position }) =>
+│ +        position ? (
+│ +          <Html
+│ +            key={def.id}
+│ +            position={position}
+│ +            center
+│ +            zIndexRange={[40, 30]}
+│ +            style={{ pointerEvents: 'auto' }}
+│ +          >
+│ +            <button
+│ +              type="button"
+│ +              className="hotspot-marker"
+│ +              data-testid={`hotspot-${def.id}`}
+│ +              title={def.label}
+│ +              onClick={(e) => {
+│ +                e.stopPropagation()
+│ +                onSelect(def)
+│ +              }}
+│ +            >
+│ +              <span className="hotspot-dot" />
+│ +              <span className="hotspot-label">{def.label}</span>
+│ +            </button>
+│ +          </Html>
+│ +        ) : null,
+│ +      )}
+│ +    </>
+│ +  )
+│ +}
+│ … omitted 33 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+☤ Hermes
+Now ControlPanel with the new sections:
+────────────────────────────────────────
+
+✗ Write src/components/ControlPanel.tsx [Refusing to overwrite src/components/ControlP...]
+📖 Read ControlPanel.tsx
+✍️ Write src/components/ControlPanel.tsx  0.1s
+│ src/components/ControlPanel.tsx
+│ @@ -1,22 +1,152 @@
+│ -import { resetCameraToDefault } from '../debug/sceneDebug'
+│ +import { useState } from 'react'
+│ +import {
+│ +  applyFabricColor,
+│ +  CAMERA_PRESETS,
+│ +  moveCameraTo,
+│ +  resetCameraToDefault,
+│ +  sceneState,
+│ +} from '../debug/sceneDebug'
+│  import { OBJECT_INFO } from '../objectInfo'
+│ +import type { AnnotationDef } from '../annotations'
+│
+│ -export function ControlPanel() {
+│ +const FABRIC_PRESETS = [
+│ +  { key: 'charcoal', name: 'Charcoal Fabric', hex: '#2b2d42' },
+│ +  { key: 'crimson', name: 'Crimson Fabric', hex: '#c1121f' },
+│ +  { key: 'sage', name: 'Sage Fabric', hex: '#4f772d' },
+│ +] as const
+│ +
+│ +const CAMERA_VIEWS = [
+│ +  { key: 'front', name: 'Front' },
+│ +  { key: 'side', name: 'Side' },
+│ +  { key: 'top', name: 'Top' },
+│ +] as const
+│ +
+│ +interface ControlPanelProps {
+│ +  annotationsVisible: boolean
+│ +  onToggleAnnotations: () => void
+│ +  selectedAnnotation: AnnotationDef | null
+│ +  onCloseAnnotation: () => void
+│ +}
+│ +
+│ +export function ControlPanel({
+│ +  annotationsVisible,
+│ +  onToggleAnnotations,
+│ +  selectedAnnotation,
+│ +  onCloseAnnotation,
+│ +}: ControlPanelProps) {
+│ +  const [activePreset, setActivePreset] = useState<string | null>(null)
+│ +
+│ +  const handleFabric = (hex: string, key: string) => {
+│ +    applyFabricColor(hex)
+│ +    setActivePreset(key)
+│ +  }
+│ +
+│ +  const handleToggle = () => {
+│ +    sceneState.annotationsVisible = !annotationsVisible
+│ +    onToggleAnnotations()
+│ +  }
+│ +
+│    return (
+│ -    <div className="control-panel" data-testid="info-panel">
+│ -      <div className="panel-header">
+│ -        <span className="panel-kicker">{OBJECT_INFO.category}</span>
+│ -        <h1 className="panel-title">{OBJECT_INFO.title}</h1>
+│ +    <>
+│ +      <div className="control-panel" data-testid="info-panel">
+│ +        <div className="panel-header">
+│ +          <span className="panel-kicker">{OBJECT_INFO.category}</span>
+│ +          <h1 className="panel-title">{OBJECT_INFO.title}</h1>
+│ +        </div>
+│ +        <p className="panel-description">{OBJECT_INFO.description}</p>
+│ +
+│ +        <div className="panel-section" data-testid="color-switcher">
+│ +          <span className="section-label">Fabric Finish</span>
+│ +          <div className="preset-row">
+│ +            {FABRIC_PRESETS.map((preset) => (
+│ +              <button
+│ +                key={preset.key}
+│ +                type="button"
+│ +                className={`fabric-btn${
+│ +                  activePreset === preset.key ? ' active' : ''
+│ +                }`}
+│ +                data-testid={`color-preset-${preset.key}`}
+│ +                style={{ borderColor: preset.hex }}
+│ +                onClick={() => handleFabric(preset.hex, preset.key)}
+│ +              >
+│ +                <span
+│ … omitted 90 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+☤ Hermes
+Now wire App state and add CSS:
+────────────────────────────────────────
+
+🔧 Patch src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -4,6 +4,7 @@
+│  import { SceneViewer } from './components/SceneViewer'
+│  import { ControlPanel } from './components/ControlPanel'
+│  import { ErrorBoundary, ErrorFallbackView } from './components/ErrorBoundary'
+│ +import type { AnnotationDef } from './annotations'
+│  import {
+│    clearLoadedScene,
+│    disposeObject,
+🔧 Patch src/App.tsx
+│ src/App.tsx
+│ @@ -48,6 +48,9 @@
+│    const [errorMessage, setErrorMessage] = useState<string | null>(null)
+│    const [object, setObject] = useState<THREE.Object3D | null>(null)
+│    const [retryToken, setRetryToken] = useState(0)
+│ +  const [annotationsVisible, setAnnotationsVisible] = useState(false)
+│ +  const [selectedAnnotation, setSelectedAnnotation] =
+│ +    useState<AnnotationDef | null>(null)
+│    const objectRef = useRef<THREE.Object3D | null>(null)
+│
+│    // Install the mandatory debug contract once the app mounts.
+
+────────────────────────────────────────
+Also on retry, should reset annotation state. Patch the render and handleRetry.
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch src/App.tsx
+│ src/App.tsx
+│ @@ -120,6 +120,21 @@
+│      setRetryToken((t) => t + 1)
+│    }, [])
+│
+│ +  const handleToggleAnnotations = useCallback(() => {
+│ +    setAnnotationsVisible((v) => {
+│ +      if (v) setSelectedAnnotation(null)
+│ +      return !v
+│ +    })
+│ +  }, [])
+│ +
+│ +  const handleHotspotSelect = useCallback((def: AnnotationDef) => {
+│ +    setSelectedAnnotation(def)
+│ +  }, [])
+│ +
+│ +  const handleCloseAnnotation = useCallback(() => {
+│ +    setSelectedAnnotation(null)
+│ +  }, [])
+│ +
+│    const handleBoundaryError = useCallback((message: string) => {
+│      sceneState.modelLoaded = false
+│      sceneState.lastError = message
+🔧 Patch src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -157,8 +157,21 @@
+│                  <span>Loading office chair…</span>
+│                </div>
+│              )}
+│ -            {object && <SceneViewer object={object} />}
+│ -            {phase === 'ready' && <ControlPanel />}
+│ +            {object && (
+│ +              <SceneViewer
+│ +                object={object}
+│ +                annotationsVisible={annotationsVisible}
+│ +                onHotspotSelect={handleHotspotSelect}
+│ +              />
+│ +            )}
+│ +            {phase === 'ready' && (
+│ +              <ControlPanel
+│ +                annotationsVisible={annotationsVisible}
+│ +                onToggleAnnotations={handleToggleAnnotations}
+│ +                selectedAnnotation={selectedAnnotation}
+│ +                onCloseAnnotation={handleCloseAnnotation}
+│ +              />
+│ +            )}
+│            </div>
+│          )}
+│        </ErrorBoundary>
+
+────────────────────────────────────────
+Diagnostics cleared (no errors reported). Also on retry, annotations state should reset
+ — clearLoadedScene sets annotationsVisible? sceneState.annotationsVisible persists
+; on retry the toggle button isn't rendered while loading. Minor: on retry, reset scene
+State.annotationsVisible = false and selected annotation. Add in handleRetry.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch src/App.tsx
+│ src/App.tsx
+│ @@ -117,6 +117,9 @@
+│      setObject(null)
+│      // Clear any cached asset data so the next load fetches fresh bytes.
+│      THREE.Cache.clear()
+│ +    sceneState.annotationsVisible = false
+│ +    setAnnotationsVisible(false)
+│ +    setSelectedAnnotation(null)
+│      setRetryToken((t) => t + 1)
+│    }, [])
+│
+
+────────────────────────────────────────
+☤ Hermes
+Now the CSS for new elements:
+────────────────────────────────────────
+
+🔧 Patch src/App.css
+│ src/App.css
+│ @@ -114,6 +114,163 @@
+│    outline-offset: 2px;
+│  }
+│
+│ +/* --- Panel sections (color presets, annotations, camera views) --- */
+│ +.panel-section {
+│ +  margin: 0 0 12px;
+│ +}
+│ +
+│ +.section-label {
+│ +  display: block;
+│ +  margin-bottom: 6px;
+│ +  font-size: 11px;
+│ +  font-weight: 600;
+│ +  letter-spacing: 0.4px;
+│ +  text-transform: uppercase;
+│ +  color: #6b7280;
+│ +}
+│ +
+│ +.preset-row {
+│ +  display: flex;
+│ +  flex-wrap: wrap;
+│ +  gap: 6px;
+│ +}
+│ +
+│ +.fabric-btn {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 6px;
+│ +  padding: 6px 10px;
+│ +  border: 2px solid #e5e7eb;
+│ +  border-radius: 8px;
+│ +  background: #fff;
+│ +  font-size: 12px;
+│ +  font-weight: 600;
+│ +  color: #374151;
+│ +  cursor: pointer;
+│ +  transition: box-shadow 0.15s ease, transform 0.15s ease;
+│ +}
+│ +
+│ +.fabric-btn:hover {
+│ +  transform: translateY(-1px);
+│ +  box-shadow: 0 3px 8px rgba(17, 24, 39, 0.12);
+│ +}
+│ +
+│ +.fabric-btn.active {
+│ +  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.35);
+│ +}
+│ +
+│ +.fabric-swatch {
+│ +  width: 14px;
+│ +  height: 14px;
+│ +  border-radius: 50%;
+│ +  border: 1px solid rgba(0, 0, 0, 0.15);
+│ +}
+│ +
+│ +.toggle-btn,
+│ +.cam-btn {
+│ +  padding: 7px 12px;
+│ +  border: none;
+│ +  border-radius: 8px;
+│ +  font-size: 13px;
+│ +  font-weight: 600;
+│ +  color: #fff;
+│ +  background: #2563eb;
+│ +  cursor: pointer;
+│ +  transition: background 0.15s ease;
+│ +}
+│ +
+│ +.cam-btn {
+│ +  background: #4b5563;
+│ +}
+│ +
+│ +.toggle-btn:hover {
+│ +  background: #1d4ed8;
+│ +}
+│ +
+│ +.cam-btn:hover {
+│ +  background: #374151;
+│ … omitted 85 diff line(s) across 1 additional file(s)/section(s)
+💻 $ npm run build  1.0s
+
+────────────────────────────────────────
+sceneDebug uses ControlsLike in MutableSceneState — ControlsLike isn't defined in sceneDebug (
+it was in SceneViewer). Fix: define the interface in sceneDebug or inline type.
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch src/debug/sceneDebug.ts
+│ src/debug/sceneDebug.ts
+│ @@ -1,6 +1,11 @@
+│  import * as THREE from 'three'
+│  import type { SceneDebugHandle } from '../types/debug'
+│  import { ANNOTATION_DEFS } from '../annotations'
+│ +
+│ +interface ControlsLike {
+│ +  target: THREE.Vector3
+│ +  update: () => void
+│ +}
+│
+│  interface ControlsInternals {
+│    sphericalDelta?: { set: (x: number, y: number, z: number) => void }
+💻 $ npm run build + 1 command  1.9s
+
+────────────────────────────────────────
+Build passes, lint clean. Quick runtime smoke check? Could run vite preview + browser
+, but spec only requires build. A quick browser verification would be valuable — check test
+ids and debug contract. Let's do a quick check with the browser tool since it exists
+. It's a reasonable verification. Serve dist and check.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Build and lint pass. Let me smoke-test the runtime behavior (color change + annotations contract) with the built app:
+────────────────────────────────────────
+
+💻 $ python3 -m http.server 4173 --directory dist >/dev/null
+🌐 Browser Open built app and verify Evolution 01 features  10.8s
+
+────────────────────────────────────────
+All verified. Interesting: default seat color was already #2b2d42 (charcoal is default). Clean
+ up: kill server.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+All features verified in the browser. Killing the preview server:
+────────────────────────────────────────
+
+⚙️ Proc kill proc_436a50e  0.2s
+
+────────────────────────────────────────
+☤ Hermes
+Evolution 01 is implemented and verified end-to-end against the built bundle.
+
+What changed:
+- src/annotations.ts (new): the three annotation defs (ann-seat "Contoured Seat", ann-backrest "Lumbar Backrest", ann-base "5-Star Caster Base") with descriptions.
+- src/debug/sceneDebug.ts: added sceneState.annotationsVisible, applyFabricColor() (touches only chair_seat and chair_backrest), CAMERA_PRESETS + moveCameraTo() (same damping-clearing logic as resetCameraToDefault), and getActiveAnnotations() now returns real {id, targetNode, visible} data. All V0 debug contracts untouched.
+- src/components/SceneViewer.tsx: hotspot markers via drei <Html> anchored at each node's world bbox center, buttons carry data-testid="hotspot-<id>".
+- src/components/ControlPanel.tsx: data-testid="color-switcher" with charcoal/crimson/sage buttons, toggle-annotations-btn, cam-preset-front/side/top, and the annotation-detail card; the V0 info-panel and reset-camera-btn remain.
+- src/App.tsx: lifted annotations-visible and selected-annotation state; retry resets both. src/App.css: styles for the new controls.
+
+Verified in-browser on the production build:
+- Color presets: seat/backrest change immediately (#c1121f after crimson) and getNodeMaterialColor reflects it; chair_base stayed #1f2229.
+- Annotations: hidden by default (visible:false), toggle reveals all three hotspot buttons with correct labels, clicking ann-base shows the detail card, re-toggle hides them and flips visible back to false.
+- Camera presets: top -> [0,3.2,0.35], front -> [0,0.9,2.6], side -> [2.6,0.9,~0], each distinct.
+
+npm run build and npm run lint both pass with zero errors (only a pre-existing chunk-size warning).
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-00c548f5636aa4359d3d95dbdb310696d8305fc289032491b3b1bf2d7d27d221
+
+Session:        local-00c548f5636aa4359d3d95dbdb310696d8305fc289032491b3b1bf2d7d27d221
+Duration:       1m 33s
+Messages:       54 (1 user, 52 tool calls)

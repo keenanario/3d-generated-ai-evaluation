@@ -1,0 +1,689 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Architecture & Testability Contract
+
+## 1. Technology Stack
+- **Frontend:** React + TypeScript + Vite
+- **3D Rendering:** Three.js + React Three Fiber (`@react-three/fiber`) + Drei (`@react-three/drei`)
+- **Asset Format:** glTF 2.0 Binary (`.glb`) served from `public/assets/`
+
+## 2. Architectural Guidelines
+- Separate 3D scene logic (`src/components/SceneViewer.tsx`), UI controls (`src/components/ControlPanel.tsx`), and error handling (`src/components/ErrorBoundary.tsx`) cleanly.
+- Clone loaded GLB scenes and materials per mesh before mutating colors so changes to one mesh never leak to unrelated meshes.
+- Render the loading indicator (`data-testid="loading-indicator"`) as a standard React DOM overlay outside `<Canvas>` rather than unmounting Drei `<Html>` inside `<Suspense>`.
+- When resetting or snapping the camera with `OrbitControls` (`enableDamping`), clear residual damping velocity before setting the final camera position and target.
+
+## 3. Mandatory Debug Contract (`window.__SCENE_DEBUG__`)
+You MUST maintain `window.__SCENE_DEBUG__` (matching `src/types/debug.ts`) at all times once the application mounts:
+- `getCameraPosition(): ` — current world `` of the active Three.js camera.
+- `getControlsTarget(): ` — current `` target of `OrbitControls`.
+- `getLoadedNodeNames(): string[]` — array of all named objects/meshes inside the loaded GLB scene.
+- `getNodeMaterialColor(nodeName: string): string | null` — lowercase hex string (e.g., `"#2b2d42"`) of the node's primary material color, or `null` if not found.
+- `getActiveAnnotations(): Array<{ id: string; targetNode: string; visible: boolean }>` — current annotation states (`[]` in V0).
+- `isModelLoaded(): boolean` — `true` once the GLB is mounted, `false` while loading or on error.
+- `getLastError(): string | null` — error message string if loading failed, otherwise `null`.
+
+# V0 Specification — Interactive 3D Articulated Robot Arm Viewer (S3)
+
+## Objective
+Build the initial version (V0) of an interactive 3D web viewer for an **Articulated Robot Arm** using the provided reference asset at `public/assets/robot_arm_ref.glb`.
+
+## Functional Requirements
+1. **3D Scene & Lighting:**
+   - Load and render `public/assets/robot_arm_ref.glb` centered cleanly in the viewport.
+   - Configure balanced studio lighting (hemisphere/ambient + directional key light with shadows + fill light) on a neutral background (`#F3F4F6`).
+2. **Camera Controls:**
+   - Enable smooth Orbit, Zoom (with sensible min/max distance limits), and Pan via `OrbitControls`.
+   - Add a visible Reset Camera button (`data-testid="reset-camera-btn"`) that restores the camera and controls target to the default framing.
+3. **Object Information Panel:**
+   - Display an information panel (`data-testid="info-panel"`) showing the object title, category, and brief description.
+4. **Loading & Error Handling:**
+   - Display a loading indicator (`data-testid="loading-indicator"`) while the GLB asset is loading.
+   - Implement an Error Boundary fallback (`data-testid="error-fallback"`) with a Retry button (`data-testid="retry-btn"`) that clears the failed asset cache and retries loading.
+5. **Responsive Layout:**
+   - Ensure the canvas and UI controls remain visible and usable with zero horizontal overflow on both desktop (`1280x720`) and mobile (`390x844`) viewports.
+
+## Verification
+- Run `npm run build` and ensure it succeeds with exit code 0 and zero TypeScript errors.
+💻 $ pwd + 3 commands  0.2s
+📖 Read package.json
+✗ Read src [Cannot read '/Users/socslab/Documents/metric/...]
+📖 Read App.tsx
+📖 Read App.css
+📖 Read index.css
+📖 Read main.tsx
+📖 Read debug.ts
+📖 Read README.md
+
+────────────────────────────────────────
+**Evaluating reset function and components**
+
+I need to ensure that the reset interface outside of the Canvas correctly calls a
+ function while holding a reference to the state. In the app, the handler for `scene
+Actions.current?.resetCamera` needs to be working. I should also start the loading
+ indicator as true and ensure that the `useGLTF` success is handled properly. An error
+ boundary will catch any issues, so I need to think about writing three components
+ with CSS.
+∴ Thought for 1s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/components/ErrorBoundary.tsx  0.2s
+│ src/components/ErrorBoundary.tsx
+│ @@ -0,0 +1,47 @@
+│ +import { Component, type ErrorInfo, type ReactNode } from 'react';
+│ +
+│ +interface ErrorBoundaryProps {
+│ +  children: ReactNode;
+│ +  onError: (message: string) => void;
+│ +  onRetry: () => void;
+│ +}
+│ +
+│ +interface ErrorBoundaryState {
+│ +  error: Error | null;
+│ +}
+│ +
+│ +export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+│ +  public state: ErrorBoundaryState = { error: null };
+│ +
+│ +  public static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+│ +    return { error };
+│ +  }
+│ +
+│ +  public componentDidCatch(error: Error, _errorInfo: ErrorInfo): void {
+│ +    this.props.onError(error.message || 'Unable to load the robot arm.');
+│ +  }
+│ +
+│ +  private retry = (): void => {
+│ +    this.setState({ error: null });
+│ +    this.props.onRetry();
+│ +  };
+│ +
+│ +  public render(): ReactNode {
+│ +    if (this.state.error) {
+│ +      return (
+│ +        <main className="error-screen" data-testid="error-fallback" role="alert">
+│ +          <section className="error-card">
+│ +            <p className="eyebrow">Viewer unavailable</p>
+│ +            <h1>We could not load the robot arm.</h1>
+│ +            <p>{this.state.error.message || 'Please check the model asset and try again.'}</p>
+│ +            <button className="primary-button" data-testid="retry-btn" type="button" onClick={this.retry}>
+│ +              Retry loading
+│ +            </button>
+│ +          </section>
+│ +        </main>
+│ +      );
+│ +    }
+│ +
+│ +    return this.props.children;
+│ +  }
+│ +}
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/components/ControlPanel.tsx
+│ src/components/ControlPanel.tsx
+│ @@ -0,0 +1,21 @@
+│ +interface ControlPanelProps {
+│ +  onResetCamera: () => void;
+│ +}
+│ +
+│ +export function ControlPanel({ onResetCamera }: ControlPanelProps) {
+│ +  return (
+│ +    <header className="viewer-toolbar">
+│ +      <div className="brand">
+│ +        <span className="brand-mark" aria-hidden="true">RA</span>
+│ +        <div>
+│ +          <p className="eyebrow">Industrial collection</p>
+│ +          <p className="brand-name">Motion Lab</p>
+│ +        </div>
+│ +      </div>
+│ +      <button className="reset-button" data-testid="reset-camera-btn" type="button" onClick={onResetCamera}>
+│ +        <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v6h-6" /></svg>
+│ +        Reset camera
+│ +      </button>
+│ +    </header>
+│ +  );
+│ +}
+
+────────────────────────────────────────
+**Considering SceneViewer setup**
+
+I’m thinking about how to better set up the SceneViewer camera using `useThree` for
+ the CameraTracker. I need to ensure controls reference the `ref`, and there’s some
+ debugging needed for the App that involves external references to three Camera instances
+ and controls that are a bit confusing. I definitely need to define the types, focusing
+ on `SceneRuntime` to include the camera and controls accurately. It's okay to mutate
+ externally if necessary!
+
+**Evaluating runtime setup**
+
+I'm thinking about how the app uses runtime and how SceneViewer fills it. I wonder
+ if using `useEffect` cleanup to set it to null can be dangerous with strict mode
+. Is there really a need for cleanup? If the canvas gets destroyed, I suppose it could
+ fallback, but I'm debugging some issues with the camera. I might need to check if
+ the camera is still active or if there's an error. I’ll implement onCreated to assign
+ runtime.camera.
+∴ Thought for 2s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -0,0 +1,114 @@
+│ +import { OrbitControls, useGLTF } from '@react-three/drei';
+│ +import { Canvas, useThree } from '@react-three/fiber';
+│ +import { useEffect, useMemo, useRef } from 'react';
+│ +import * as THREE from 'three';
+│ +import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│ +import { clone } from 'three/examples/jsm/utils/SkeletonUtils.js';
+│ +
+│ +const ASSET_URL = '/assets/robot_arm_ref.glb';
+│ +
+│ +export interface SceneRuntime {
+│ +  camera: THREE.Camera | null;
+│ +  controls: OrbitControlsImpl | null;
+│ +  model: THREE.Object3D | null;
+│ +  resetCamera: (() => void) | null;
+│ +}
+│ +
+│ +interface SceneViewerProps {
+│ +  runtime: SceneRuntime;
+│ +  onModelLoaded: () => void;
+│ +}
+│ +
+│ +function CameraRegistration({ runtime }: Pick<SceneViewerProps, 'runtime'>) {
+│ +  const camera = useThree((state) => state.camera);
+│ +  useEffect(() => {
+│ +    runtime.camera = camera;
+│ +  }, [camera, runtime]);
+│ +  return null;
+│ +}
+│ +
+│ +function RobotModel({ runtime, onModelLoaded }: SceneViewerProps) {
+│ +  const { scene } = useGLTF(ASSET_URL);
+│ +  const controlsRef = useRef<OrbitControlsImpl>(null);
+│ +
+│ +  const { model, radius } = useMemo(() => {
+│ +    const instance = clone(scene);
+│ +    instance.traverse((object) => {
+│ +      if (!(object instanceof THREE.Mesh)) return;
+│ +      object.castShadow = true;
+│ +      object.receiveShadow = true;
+│ +      object.material = Array.isArray(object.material)
+│ +        ? object.material.map((material) => material.clone())
+│ +        : object.material.clone();
+│ +    });
+│ +
+│ +    const bounds = new THREE.Box3().setFromObject(instance);
+│ +    const center = bounds.getCenter(new THREE.Vector3());
+│ +    const size = bounds.getSize(new THREE.Vector3());
+│ +    instance.position.sub(center);
+│ +    return { model: instance, radius: Math.max(size.length() / 2, 1) };
+│ +  }, [scene]);
+│ +
+│ +  useEffect(() => {
+│ +    const controls = controlsRef.current;
+│ +    if (!controls || !(runtime.camera instanceof THREE.PerspectiveCamera)) return;
+│ +
+│ +    const camera = runtime.camera;
+│ +    const framingDistance = radius * 2.8;
+│ +    const initialPosition = new THREE.Vector3(framingDistance, radius * 1.45, framingDistance);
+│ +    const target = new THREE.Vector3(0, 0, 0);
+│ +
+│ +    const resetCamera = () => {
+│ +      // Disabling damping for this frame flushes the in-flight OrbitControls motion.
+│ +      const dampingWasEnabled = controls.enableDamping;
+│ +      controls.enableDamping = false;
+│ +      camera.position.copy(initialPosition);
+│ +      controls.target.copy(target);
+│ +      controls.update();
+│ +      controls.saveState();
+│ +      controls.enableDamping = dampingWasEnabled;
+│ +      controls.update();
+│ +    };
+│ +
+│ +    controls.minDistance = Math.max(radius * 0.75, 0.5);
+│ +    controls.maxDistance = radius * 7;
+│ +    runtime.controls = controls;
+│ +    runtime.model = model;
+│ +    runtime.resetCamera = resetCamera;
+│ +    resetCamera();
+│ … omitted 36 diff line(s) across 1 additional file(s)/section(s)
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -1,3 +1,111 @@
+│ -export default function App() { 
+│ -  return <div />; 
+│ -}+import { Suspense, useCallback, useEffect, useRef, useState } from 'react';
+│ +import * as THREE from 'three';
+│ +import { ControlPanel } from './components/ControlPanel';
+│ +import { ErrorBoundary } from './components/ErrorBoundary';
+│ +import { clearRobotAssetCache, SceneViewer, type SceneRuntime } from './components/SceneViewer';
+│ +import './App.css';
+│ +import type { SceneDebugHandle } from './types/debug';
+│ +
+│ +const INITIAL_RUNTIME: SceneRuntime = {
+│ +  camera: null,
+│ +  controls: null,
+│ +  model: null,
+│ +  resetCamera: null,
+│ +};
+│ +
+│ +function InfoPanel() {
+│ +  return (
+│ +    <aside className="info-panel" data-testid="info-panel">
+│ +      <p className="eyebrow">Object details</p>
+│ +      <h1>Articulated Robot Arm</h1>
+│ +      <dl>
+│ +        <div><dt>Category</dt><dd>Industrial robotics</dd></div>
+│ +        <div><dt>Model</dt><dd>Six-axis manipulator</dd></div>
+│ +      </dl>
+│ +      <p className="description">A precision articulated arm designed for controlled pick, place, and assembly workflows.</p>
+│ +      <p className="gesture-hint"><span aria-hidden="true">↗</span> Drag to orbit · Scroll to zoom · Right-drag to pan</p>
+│ +    </aside>
+│ +  );
+│ +}
+│ +
+│ +export default function App() {
+│ +  const runtime = useRef<SceneRuntime>(INITIAL_RUNTIME);
+│ +  const isModelLoaded = useRef(false);
+│ +  const lastError = useRef<string | null>(null);
+│ +  const [loading, setLoading] = useState(true);
+│ +  const [attempt, setAttempt] = useState(0);
+│ +
+│ +  useEffect(() => {
+│ +    const debug: SceneDebugHandle = {
+│ +      getCameraPosition: () => {
+│ +        const position = runtime.current.camera?.position;
+│ +        return position ? [position.x, position.y, position.z] : [0, 0, 0];
+│ +      },
+│ +      getControlsTarget: () => {
+│ +        const target = runtime.current.controls?.target;
+│ +        return target ? [target.x, target.y, target.z] : [0, 0, 0];
+│ +      },
+│ +      getLoadedNodeNames: () => {
+│ +        const names: string[] = [];
+│ +        runtime.current.model?.traverse((node) => {
+│ +          if (node.name) names.push(node.name);
+│ +        });
+│ +        return names;
+│ +      },
+│ +      getNodeMaterialColor: (nodeName: string) => {
+│ +        let color: string | null = null;
+│ +        runtime.current.model?.traverse((node) => {
+│ +          if (color || node.name !== nodeName || !(node instanceof THREE.Mesh)) return;
+│ +          const material = Array.isArray(node.material) ? node.material[0] : node.material;
+│ +          if ('color' in material && material.color instanceof THREE.Color) color = `#${material.color.getHexString()}`;
+│ +        });
+│ +        return color;
+│ +      },
+│ +      getActiveAnnotations: () => [],
+│ +      isModelLoaded: () => isModelLoaded.current,
+│ +      getLastError: () => lastError.current,
+│ +    };
+│ +    window.__SCENE_DEBUG__ = debug;
+│ +    return () => {
+│ +      delete window.__SCENE_DEBUG__;
+│ +    };
+│ +  }, []);
+│ +
+│ +  const handleLoaded = useCallback(() => {
+│ +    isModelLoaded.current = true;
+│ +    lastError.current = null;
+│ … omitted 35 diff line(s) across 1 additional file(s)/section(s)
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/App.css
+│ src/App.css
+│ @@ -1,184 +1,60 @@
+│ -.counter {
+│ -  font-size: 16px;
+│ -  padding: 5px 10px;
+│ -  border-radius: 5px;
+│ -  color: var(--accent);
+│ -  background: var(--accent-bg);
+│ -  border: 2px solid transparent;
+│ -  transition: border-color 0.3s;
+│ -  margin-bottom: 24px;
+│ -
+│ -  &:hover {
+│ -    border-color: var(--accent-border);
+│ -  }
+│ -  &:focus-visible {
+│ -    outline: 2px solid var(--accent);
+│ -    outline-offset: 2px;
+│ -  }
+│ +.app-shell {
+│ +  min-height: 100svh;
+│ +  overflow: hidden;
+│ +  color: #18212f;
+│ +  background: #f3f4f6;
+│  }
+│
+│ -.hero {
+│ -  position: relative;
+│ -
+│ -  .base,
+│ -  .framework,
+│ -  .vite {
+│ -    inset-inline: 0;
+│ -    margin: 0 auto;
+│ -  }
+│ -
+│ -  .base {
+│ -    width: 170px;
+│ -    position: relative;
+│ -    z-index: 0;
+│ -  }
+│ -
+│ -  .framework,
+│ -  .vite {
+│ -    position: absolute;
+│ -  }
+│ -
+│ -  .framework {
+│ -    z-index: 1;
+│ -    top: 34px;
+│ -    height: 28px;
+│ -    transform: perspective(2000px) rotateZ(300deg) rotateX(44deg) rotateY(39deg)
+│ -      scale(1.4);
+│ -  }
+│ -
+│ -  .vite {
+│ -    z-index: 0;
+│ -    top: 107px;
+│ -    height: 26px;
+│ -    width: auto;
+│ -    transform: perspective(2000px) rotateZ(300deg) rotateX(40deg) rotateY(39deg)
+│ -      scale(0.8);
+│ -  }
+│ +.viewer-toolbar {
+│ +  height: 72px;
+│ +  padding: 0 4.5vw;
+│ +  display: flex;
+│ +  align-items: center;
+│ +  justify-content: space-between;
+│ +  border-bottom: 1px solid #dfe3e8;
+│ +  background: rgba(255, 255, 255, 0.86);
+│  }
+│
+│ -#center {
+│ -  display: flex;
+│ -  flex-direction: column;
+│ -  gap: 25px;
+│ -  place-content: center;
+│ -  place-items: center;
+│ -  flex-grow: 1;
+│ … omitted 159 diff line(s) across 1 additional file(s)/section(s)
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/index.css
+│ src/index.css
+│ @@ -1,111 +1,14 @@
+│ +* { box-sizing: border-box; }
+│ +
+│  :root {
+│ -  --text: #6b6375;
+│ -  --text-h: #08060d;
+│ -  --bg: #fff;
+│ -  --border: #e5e4e7;
+│ -  --code-bg: #f4f3ec;
+│ -  --accent: #aa3bff;
+│ -  --accent-bg: rgba(170, 59, 255, 0.1);
+│ -  --accent-border: rgba(170, 59, 255, 0.5);
+│ -  --social-bg: rgba(244, 243, 236, 0.5);
+│ -  --shadow:
+│ -    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+│ -
+│ -  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ -  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ -  --mono: ui-monospace, Consolas, monospace;
+│ -
+│ -  font: 18px/145% var(--sans);
+│ -  letter-spacing: 0.18px;
+│ -  color-scheme: light dark;
+│ -  color: var(--text);
+│ -  background: var(--bg);
+│ +  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+│ +  color: #18212f;
+│ +  background: #f3f4f6;
+│    font-synthesis: none;
+│    text-rendering: optimizeLegibility;
+│    -webkit-font-smoothing: antialiased;
+│ -  -moz-osx-font-smoothing: grayscale;
+│ -
+│ -  @media (max-width: 1024px) {
+│ -    font-size: 16px;
+│ -  }
+│  }
+│
+│ -@media (prefers-color-scheme: dark) {
+│ -  :root {
+│ -    --text: #9ca3af;
+│ -    --text-h: #f3f4f6;
+│ -    --bg: #16171d;
+│ -    --border: #2e303a;
+│ -    --code-bg: #1f2028;
+│ -    --accent: #c084fc;
+│ -    --accent-bg: rgba(192, 132, 252, 0.15);
+│ -    --accent-border: rgba(192, 132, 252, 0.5);
+│ -    --social-bg: rgba(47, 48, 58, 0.5);
+│ -    --shadow:
+│ -      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+│ -  }
+│ -
+│ -  #social .button-icon {
+│ -    filter: invert(1) brightness(2);
+│ -  }
+│ -}
+│ -
+│ -#root {
+│ -  width: 1126px;
+│ -  max-width: 100%;
+│ -  margin: 0 auto;
+│ -  text-align: center;
+│ -  border-inline: 1px solid var(--border);
+│ -  min-height: 100svh;
+│ -  display: flex;
+│ -  flex-direction: column;
+│ -  box-sizing: border-box;
+│ -}
+│ -
+│ -body {
+│ -  margin: 0;
+│ -}
+│ -
+│ -h1,
+│ -h2 {
+│ -  font-family: var(--heading);
+│ -  font-weight: 500;
+│ -  color: var(--text-h);
+│ … omitted 41 diff line(s) across 1 additional file(s)/section(s)
+✗ $ npm run build + 3 commands  3.0s [exit 1]
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/utils/modelCache.ts
+│ src/utils/modelCache.ts
+│ @@ -0,0 +1,7 @@
+│ +import { useGLTF } from '@react-three/drei';
+│ +
+│ +const ASSET_URL = '/assets/robot_arm_ref.glb';
+│ +
+│ +export function clearRobotAssetCache(): void {
+│ +  useGLTF.clear(ASSET_URL);
+│ +}
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -15,20 +15,12 @@
+│  }
+│
+│  interface SceneViewerProps {
+│ -  runtime: SceneRuntime;
+│ -  onModelLoaded: () => void;
+│ +  onSceneReady: (scene: SceneRuntime) => void;
+│  }
+│
+│ -function CameraRegistration({ runtime }: Pick<SceneViewerProps, 'runtime'>) {
+│ +function RobotModel({ onSceneReady }: SceneViewerProps) {
+│ +  const { scene } = useGLTF(ASSET_URL);
+│    const camera = useThree((state) => state.camera);
+│ -  useEffect(() => {
+│ -    runtime.camera = camera;
+│ -  }, [camera, runtime]);
+│ -  return null;
+│ -}
+│ -
+│ -function RobotModel({ runtime, onModelLoaded }: SceneViewerProps) {
+│ -  const { scene } = useGLTF(ASSET_URL);
+│    const controlsRef = useRef<OrbitControlsImpl>(null);
+│
+│    const { model, radius } = useMemo(() => {
+│ @@ -51,15 +43,13 @@
+│
+│    useEffect(() => {
+│      const controls = controlsRef.current;
+│ -    if (!controls || !(runtime.camera instanceof THREE.PerspectiveCamera)) return;
+│ +    if (!controls || !(camera instanceof THREE.PerspectiveCamera)) return;
+│
+│ -    const camera = runtime.camera;
+│      const framingDistance = radius * 2.8;
+│      const initialPosition = new THREE.Vector3(framingDistance, radius * 1.45, framingDistance);
+│      const target = new THREE.Vector3(0, 0, 0);
+│ -
+│      const resetCamera = () => {
+│ -      // Disabling damping for this frame flushes the in-flight OrbitControls motion.
+│ +      // Disabling damping for this frame flushes in-flight OrbitControls motion.
+│        const dampingWasEnabled = controls.enableDamping;
+│        controls.enableDamping = false;
+│        camera.position.copy(initialPosition);
+│ @@ -72,12 +62,9 @@
+│
+│      controls.minDistance = Math.max(radius * 0.75, 0.5);
+│      controls.maxDistance = radius * 7;
+│ -    runtime.controls = controls;
+│ -    runtime.model = model;
+│ -    runtime.resetCamera = resetCamera;
+│      resetCamera();
+│ -    onModelLoaded();
+│ -  }, [model, onModelLoaded, radius, runtime]);
+│ +    onSceneReady({ camera, controls, model, resetCamera });
+│ +  }, [camera, model, onSceneReady, radius]);
+│
+│    return (
+│      <>
+│ @@ -87,20 +74,14 @@
+│    );
+│  }
+│
+│ -export function SceneViewer({ runtime, onModelLoaded }: SceneViewerProps) {
+│ +export function SceneViewer({ onSceneReady }: SceneViewerProps) {
+│    return (
+│ -    <Canvas
+│ -      shadows
+│ -      camera={{ fov: 42, near: 0.1, far: 1000, position: [7, 5, 7] }}
+│ -      dpr={[1, 2]}
+│ -      gl={{ antialias: true }}
+│ -    >
+│ -      <CameraRegistration runtime={runtime} />
+│ +    <Canvas shadows camera={{ fov: 42, near: 0.1, far: 1000, position: [7, 5, 7] }} dpr={[1, 2]} gl={{ antialias: true }}>
+│        <color attach="background" args={['#F3F4F6']} />
+│        <hemisphereLight args={['#ffffff', '#aeb6c2', 2.2]} />
+│        <directionalLight castShadow intensity={3.1} position={[7, 10, 6]} shadow-mapSize={[2048, 2048]} />
+│        <directionalLight intensity={1.3} position={[-6, 4, -5]} />
+│ -      <RobotModel runtime={runtime} onModelLoaded={onModelLoaded} />
+│ +      <RobotModel onSceneReady={onSceneReady} />
+│        <mesh receiveShadow rotation-x={-Math.PI / 2} position={[0, -2.1, 0]}>
+│ … omitted 10 diff line(s) across 1 additional file(s)/section(s)
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -2,7 +2,8 @@
+│  import * as THREE from 'three';
+│  import { ControlPanel } from './components/ControlPanel';
+│  import { ErrorBoundary } from './components/ErrorBoundary';
+│ -import { clearRobotAssetCache, SceneViewer, type SceneRuntime } from './components/SceneViewer';
+│ +import { SceneViewer, type SceneRuntime } from './components/SceneViewer';
+│ +import { clearRobotAssetCache } from './utils/modelCache';
+│  import './App.css';
+│  import type { SceneDebugHandle } from './types/debug';
+│
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -72,7 +72,8 @@
+│      };
+│    }, []);
+│
+│ -  const handleLoaded = useCallback(() => {
+│ +  const handleSceneReady = useCallback((scene: SceneRuntime) => {
+│ +    runtime.current = scene;
+│      isModelLoaded.current = true;
+│      lastError.current = null;
+│      setLoading(false);
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/App.tsx
+│ src/App.tsx
+│ @@ -101,7 +101,7 @@
+│          <section className="viewer-layout" aria-label="Interactive 3D robot arm viewer">
+│            <div className="canvas-frame">
+│              <Suspense fallback={null}>
+│ -              <SceneViewer key={attempt} runtime={runtime.current} onModelLoaded={handleLoaded} />
+│ +              <SceneViewer key={attempt} onSceneReady={handleSceneReady} />
+│              </Suspense>
+│              {loading && <div className="loading-overlay" data-testid="loading-indicator" role="status"><span className="loader" />Loading robot arm…</div>}
+│            </div>
+
+────────────────────────────────────────
+**Clarifying function parameters**
+
+I'm thinking about the error boundary in my code. It seems like I'm not using the
+ `unused` argument effectively. I wonder if I could remove that altogether. It might
+ be okay to use no parameters at all here instead. Also, I’m considering that the
+ lifecycle signature may allow me to omit the second parameter. I need to double-check
+ these details to ensure everything's working as it should!
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/components/ErrorBoundary.tsx
+│ src/components/ErrorBoundary.tsx
+│ @@ -17,7 +17,7 @@
+│      return { error };
+│    }
+│
+│ -  public componentDidCatch(error: Error, _errorInfo: ErrorInfo): void {
+│ +  public componentDidCatch(error: Error): void {
+│      this.props.onError(error.message || 'Unable to load the robot arm.');
+│    }
+│
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/gpt-5.6-terra/S3_robot_arm/rep_04/workspace/src/components/ErrorBoundary.tsx
+│ src/components/ErrorBoundary.tsx
+│ @@ -1,4 +1,4 @@
+│ -import { Component, type ErrorInfo, type ReactNode } from 'react';
+│ +import { Component, type ReactNode } from 'react';
+│
+│  interface ErrorBoundaryProps {
+│    children: ReactNode;
+💻 $ npm run build + 3 commands  2.3s
+
+────────────────────────────────────────
+**Inspecting git status**
+
+I need to check the output of `git diff --stat` in the terminal since the user wants
+ a concise final result. I’ll focus on keeping it clear and straightforward, avoiding
+ any extra notes. It’s important to provide just the essential information the user
+ is looking for without complicating things. I’ll make sure to deliver exactly what's
+ needed to fulfill their request effectively!
+∴ Thought for 2s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Implemented the articulated robot arm viewer.
+
+- Added Three.js/R3F GLB loading, cloned scenes/materials, studio lighting, shadows, responsive OrbitControls, and camera reset.
+- Added object info panel, DOM loading overlay, error fallback with cache-clearing retry, and responsive desktop/mobile styling.
+- Maintained window.__SCENE_DEBUG__ with camera, controls, nodes, material color, annotations, load state, and error accessors.
+- Verified: npm run build and npm run lint pass with zero errors.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-9ad9bc1976fa8e6a091eb0847db6dbd1003326c9be82fa7563444a44ae99ae19
+
+Session:        local-9ad9bc1976fa8e6a091eb0847db6dbd1003326c9be82fa7563444a44ae99ae19
+Duration:       1m 50s
+Messages:       43 (1 user, 41 tool calls)

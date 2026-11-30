@@ -1,0 +1,178 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Architecture & Testability Contract
+
+## 1. Technology Stack
+- **Frontend:** React + TypeScript + Vite
+- **3D Rendering:** Three.js + React Three Fiber (`@react-three/fiber`) + Drei (`@react-three/drei`)
+- **Asset Format:** glTF 2.0 Binary (`.glb`) served from `public/assets/`
+
+## 2. Architectural Guidelines
+- Separate 3D scene logic (`src/components/SceneViewer.tsx`), UI controls (`src/components/ControlPanel.tsx`), and error handling (`src/components/ErrorBoundary.tsx`) cleanly.
+- Clone loaded GLB scenes and materials per mesh before mutating colors so changes to one mesh never leak to unrelated meshes.
+- Render the loading indicator (`data-testid="loading-indicator"`) as a standard React DOM overlay outside `<Canvas>` rather than unmounting Drei `<Html>` inside `<Suspense>`.
+- When resetting or snapping the camera with `OrbitControls` (`enableDamping`), clear residual damping velocity before setting the final camera position and target.
+
+## 3. Mandatory Debug Contract (`window.__SCENE_DEBUG__`)
+You MUST maintain `window.__SCENE_DEBUG__` (matching `src/types/debug.ts`) at all times once the application mounts:
+- `getCameraPosition(): ` — current world `` of the active Three.js camera.
+- `getControlsTarget(): ` — current `` target of `OrbitControls`.
+- `getLoadedNodeNames(): string[]` — array of all named objects/meshes inside the loaded GLB scene.
+- `getNodeMaterialColor(nodeName: string): string | null` — lowercase hex string (e.g., `"#2b2d42"`) of the node's primary material color, or `null` if not found.
+- `getActiveAnnotations(): Array<{ id: string; targetNode: string; visible: boolean }>` — current annotation states (`[]` in V0).
+- `isModelLoaded(): boolean` — `true` once the GLB is mounted, `false` while loading or on error.
+- `getLastError(): string | null` — error message string if loading failed, otherwise `null`.
+
+# V0 Specification — Interactive 3D Desk Lamp Viewer (S1)
+
+## Objective
+Build the initial version (V0) of an interactive 3D web viewer for an **Articulated Desk Lamp** using the provided reference asset at `public/assets/desk_lamp_ref.glb`.
+
+## Functional Requirements
+1. **3D Scene & Lighting:**
+   - Load and render `public/assets/desk_lamp_ref.glb` centered cleanly in the viewport.
+   - Configure balanced studio lighting (hemisphere/ambient + directional key light with shadows + fill light) on a neutral background (`#F3F4F6`).
+2. **Camera Controls:**
+   - Enable smooth Orbit, Zoom (with sensible min/max distance limits), and Pan via `OrbitControls`.
+   - Add a visible Reset Camera button (`data-testid="reset-camera-btn"`) that restores the camera and controls target to the default framing.
+3. **Object Information Panel:**
+   - Display an information panel (`data-testid="info-panel"`) showing the object title, category, and brief description.
+4. **Loading & Error Handling:**
+   - Display a loading indicator (`data-testid="loading-indicator"`) while the GLB asset is loading.
+   - Implement an Error Boundary fallback (`data-testid="error-fallback"`) with a Retry button (`data-testid="retry-btn"`) that clears the failed asset cache and retries loading.
+5. **Responsive Layout:**
+   - Ensure the canvas and UI controls remain visible and usable with zero horizontal overflow on both desktop (`1280x720`) and mobile (`390x844`) viewports.
+
+## Verification
+- Run `npm run build` and ensure it succeeds with exit code 0 and zero TypeScript errors.
+💻 $ cat package.json tsconfig.json + 3 commands  0.1s
+✗ $ cat src/App.tsx src/main.tsx src/types/debug.ts src/index.css tsconfig.app.json index.html + 2 commands [BLOCKED: Command flagged as dangerous (script...]
+💻 $ cat src/App.tsx src/main.tsx src/types/debug.ts src/index.css tsconfig.app.json index.html + 1 command
+✗ Exec import json,struct [This code is not allowed in an unattended session — it did not run.]
+
+────────────────────────────────────────
+I can't read the GLB directly, so I'll try pulling the JSON header out with `strings` and grep.
+
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ head -c 6000 public/assets/desk_lamp_ref.glb | strings
+
+────────────────────────────────────────
+I'm treating the lamp as roughly 0.4 meters tall, so my plan is to normalize the model
+ by computing its bounding box, then scaling and centering it so the framing follows from those
+ bounds. Next I'm starting the file layout, beginning with App.tsx, which will hold the over
+all structure and an ErrorBoundary keyed to reset.
+
+I'm laying out the components now: the loading overlay, the control panel, and the sc
+ene viewer. For the loading state, I'm having SceneViewer report back through a small
+ debug state module, and I'm keeping the error boundary around the viewer in App so err
+ors thrown inside the Canvas get caught and swapped for a fallback.
+
+I'm setting up the debug camera and scene refs, and I'm cloning the loaded scene and its
+ materials so edits stay isolated. For the lighting I'm adding a shadow-casting directional light with
+ a shadow-only ground plane over a light background, and I'm turning off tone mapping so
+ the colors stay accurate.
+
+I'm working out the camera defaults now: scaling the model so its largest dimension is 2 
+and framing it from the computed bounding box. The reset logic will turn off damping,
+ zero the orbit state, then set the camera position and target directly, and the reset button will re
+ach it through a function the viewer registers in the debug state module.
+
+I'm laying out the layout rules next: a flex container with the canvas filling the left side
+ and a 320px panel on the right on desktop, stacking into a column on mobile with the
+ panel capped in height. I'm replacing the index.css root styles and deleting App.
+css since nothing imports it. The info panel gets its reset button, and for debugging I'm coll
+ecting node names from the model hierarchy and picking a color for each node from
+ its first mesh's material.
+
+I'm having SceneViewer report when the model has loaded, which lets the overlay h
+ide, and on retry I'll reset that flag. The error state will come from the boundary's
+ onError callback, and I'm planning to keep the loading and error handling in App
+'s state. For the Suspense around the model inside the Canvas, I'll use a null fallback.
+
+
+I'm wiring up the error boundary's retry path: it clears the cached model through
+ a prop the App provides, then resets its own error state, and the App remounts the vi
+ewer with a new key. For the config, MODEL_URL goes in its own file so the component
+ files only export components. Last, I'm exposing the camera through a module-level deb
+ug state set from an effect, plus the directional light's shadow setup.
+
+I'm setting the shadow map to 2048 with the camera bounds at ±3, and placing a sh
+adow-receiving ground plane inside the model group at the bottom of the scaled box. Me
+shes will both cast and receive shadows, with double-sided materials and a small sh
+adow bias.
+
+∴ Thought for 17s
+────────────────────────────────────────
+
+✗ $ mkdir -p src/components + 251 commands  0.3s [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+The heredoc python command got blocked, so nothing ran at all. I'm weighing whether to retry the
+ shell command without the python line, or split the work into several write_file calls in
+ parallel. Either way the whole thing has to be sent again.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ mkdir -p src/components + 249 commands  3.3s
+
+────────────────────────────────────────
+I'm checking whether the controls ref is actually set by the time the reset effect runs, since the
+ OrbitControls child should assign it before the parent's effect fires. I'll treat the debug camera
+'s makeDefault setup as fine.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ sed -i 's/componentDidCatch(error: Error, _info: ErrorInfo) {/componentDidCatch(error: Error) {/; s/import { Component, type ErrorInfo, type ReactNode }/import { Component, type ReactNode }/' src/components/ErrorBoundary.tsx + 2 commands [exit 1]
+🔧 Patch src/components/ErrorBoundary.tsx  0.2s
+│ src/components/ErrorBoundary.tsx
+│ @@ -18,7 +18,7 @@
+│      return { error };
+│    }
+│
+│ -  componentDidCatch(error: Error, _info: ErrorInfo) {
+│ +  componentDidCatch(error: Error) {
+│      this.props.onError?.(error);
+│    }
+│
+🔧 Patch src/components/ErrorBoundary.tsx  0.2s
+│ src/components/ErrorBoundary.tsx
+│ @@ -1,4 +1,4 @@
+│ -import { Component, type ErrorInfo, type ReactNode } from 'react';
+│ +import { Component, type ReactNode } from 'react';
+│
+│  interface Props {
+│    children: ReactNode;
+💻 $ npm run lint + 1 command  1.7s
+
+────────────────────────────────────────
+☤ Hermes
+The V0 desk lamp viewer is built. npm run build and npm run lint both pass with no errors. I haven't opened it in a browser, so the rendering, camera reset, error retry and the 1280x720 and 390x844 layouts are untested. I also couldn't inspect the GLB in code (script execution was blocked), so I read its node list from the file header instead.
+
+- Scene: SceneViewer.tsx loads desk_lamp_ref.glb, clones the scene and each material per mesh, and scales and centres the lamp on the origin. Lighting is a hemisphere light, a shadow-casting key light and a fill light, on a #F3F4F6 background with a shadow-catching ground plane.- Camera: OrbitControls has damping, pan, zoom limits (1.5 to 10), and the polar angle is capped so the camera stays above the ground. Reset Camera clears the damping velocity, then restores the default position and target.- UI: ControlPanel.tsx holds info-panel (title, category, description) and reset-camera-btn. The loading indicator is a plain DOM overlay outside <Canvas>.- Errors: ErrorBoundary.tsx shows error-fallback and retry-btn. Retry calls useGLTF.clear on the model URL and remounts the viewer.
+- Debug contract: window.__SCENE_DEBUG__ is installed when App mounts, backed by src/debugState.ts. All seven methods are implemented and getActiveAnnotations returns [].
+- Layout: On desktop the canvas sits beside a 320px side panel. At 768px and below the panel moves under the canvas, with overflow: hidden on the page.
+
+I replaced the starter styles in src/index.css and rewrote src/App.css. I added src/config.ts for the model URL and camera constants.
+
+The build prints a warning that the JS bundle is about 1.2 MB. It doesn't fail the build, and I left it alone.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-9c2170f1e2ab2b2d96240a64a8136e8333ec7e9d383cd1c1321de3d0d153ceae
+
+Session:        local-9c2170f1e2ab2b2d96240a64a8136e8333ec7e9d383cd1c1321de3d0d153ceae
+Duration:       1m 48s
+Messages:       22 (1 user, 20 tool calls)

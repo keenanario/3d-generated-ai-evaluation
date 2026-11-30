@@ -1,0 +1,1057 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S3: Articulated Robot Arm)
+
+## Objective
+Extend the V0 Robot Arm viewer with per-part industrial coating color customization, 3D hotspot annotations, and camera view presets. All V0 features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 industrial finish presets:
+     - Industrial Orange (`#e85d04`) — button `data-testid="color-preset-orange"`
+     - Stealth Charcoal (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Olive Green (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`robot_turret`**, **`robot_arm_lower`**, and **`robot_arm_upper`**. Do NOT alter `robot_base`, `robot_joint_shoulder`, `robot_joint_elbow`, `robot_wrist`, `robot_gripper_left`, or `robot_gripper_right`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of these GLB nodes:
+     - `robot_base` — ID: `ann-base`, Label: `"Pedestal Base"` (`data-testid="hotspot-ann-base"`)
+     - `robot_joint_elbow` — ID: `ann-elbow`, Label: `"Elbow Actuator"` (`data-testid="hotspot-ann-elbow"`)
+     - `robot_wrist` — ID: `ann-wrist`, Label: `"Wrist & Gripper Mount"` (`data-testid="hotspot-ann-wrist"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top (`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+
+────────────────────────────────────────
+Let me look at the repo.
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ ls -R . -p + 1 command
+✗ $ ls src src/* 2>/dev/null + 1 command [exit 1]
+📖 Read App.tsx
+📖 Read SceneViewer.tsx
+📖 Read sceneState.ts
+📖 Read debug.ts
+📖 Read ControlPanel.tsx
+📖 Read App.css
+
+────────────────────────────────────────
+I need to design the implementation:
+
+1. Color switcher: presets updating only 3 nodes' material colors. State lives in App,
+ applied in RobotArmModel via effect that finds meshes by name and sets material.color.
+ Note: `getNodeMaterialColor` reads modelRoot's node — since materials are cloned per mesh
+, updating mesh.material.color works. But careful: the three meshes may share... we
+ clone per mesh already. Update each mesh's material color (and all materials in array).
+
+2. Annotations: hotspots anchored to world center of GLB nodes. Node world center
+ — but model root is offset by group position. Since modelRoot is inside a group with offset,
+ world positions include offset. Better: render annotations inside the same group as the model
+ (as children of the group with offset), anchored to local center of node in model root
+ space. Or compute using node's world position and render in world coords outside
+ the group. Simplest: render an `<Annotations>` component inside the model's group,
+ computing each target node's bounding box center in the model's local space via Box
+3.setFromObject(node).center (local coords), since group offsets apply. Actually setFromObject returns
+ world coords of node in its own world. If rendered inside the group with same offset, need
+ local coords relative to model root: use box center in world minus group offset... simpler:
+ compute using model.updateMatrixWorld, then box from node → world center; then render
+ hotspot in the Canvas root at that world position? Canvas root coordinates equal world
+ coordinates, and group applies offset which is a translation, so world center = local
+ center + offset. If I render hotspots as children of the same offset group, and compute
+ local center = worldBoxCenter - offset, that works. Or easier: render hotspots inside the group
+ and compute local box: clone-free — use node's geometry boundingBox merged with node
+.matrixWorld relative to model root... Overkill. Simple approach: compute local center
+ = box.getCenter(world) minus group offset. I have offset in framing. Fine.
+
+Actually even simpler: instead of computing boxes in world, compute via model root: `new
+ THREE.Box3().setFromObject(node)` gives world coords (after updateWorldMatrix). local
+Center = center.sub(modelRoot.getWorldPosition?) — modelRoot world position = offset
+ (since primitive inside group at position offset). So local = world - offsetVec. Good.
+
+Use drei `Html` for hotspots? Html requires proper events; drei Html works with oc
+clusion etc. Simplest robust: use drei `Html` with `center` and pointer events to
+ render hotspot markers and detail card. Clicking hotspot displays a detail card — could
+ be the Html overlay outside or next to it. Use Html for hotspots (billboard pin),
+ and the detail card rendered in overlay-ui (outside canvas) with data-testid="annotation
+-detail". That's simplest and robust for tests.
+
+But hotspot world center tracking must update per frame (nodes move? static GLB, no animation,
+ so static). Compute once after mount with useEffect. Good.
+
+Also `getActiveAnnotations()` returns {id, targetNode, visible} — update sceneState.annotations on
+ toggle. Include visible = annotationsEnabled.
+
+3. Camera presets: front/side/top buttons. Implement via sceneState similar to apply
+DefaultFraming: add a function `applyCameraPreset(name)` computing positions from default
+Target and distance. Use sceneState.defaultTarget and defaultCameraPos distance. Front: (
+0, target.y+something, +dist), Side: (+dist, target.y+..., 0), Top: (0, target.y+
+dist, small epsilon). Each sets camera position + controls target, then controls.update(). Dist
+inct viewpoints. Also add small elevation for front/side so unobstructed.
+
+Move camera preset function into sceneState.ts and call from App via CameraRig signal
+ — simplest: add `cameraPreset` signal state in App, CameraRig effect reacts. Or directly
+ call applyCameraPreset from button handler since sceneState holds camera/controls refs
+ — no need for signal; call directly in onClick. Same-day reset works via applyDefaultF
+raming. Good, direct calls.
+
+Also color preset: directly manipulate sceneState.modelRoot materials from App's handler. Even
+ simpler — no React state needed for application; but keeping state for active preset
+ styling is nice. Use sceneState.modelRoot.find... set colors directly; the debug
+ reads live. Also update needsUpdate not needed for color.
+
+Implementation plan:
+- sceneState.ts: add COLOR_PRESETS map, PAINTABLE_NODES list, applyColorPreset(name),
+ applyCameraPreset(name). annotations toggle helpers: setAnnotationsVisible(visible
+) updates sceneState.annotations. Define ANNOTATIONS metadata (id, targetNode, label,
+ description) in a new module or sceneState.
+- New component Hotspots.tsx: inside Canvas, within group, computes positions and renders Html markers
+; visibility prop; onSelect(id) to show detail card in ControlPanel/overlay.
+- ControlPanel.tsx: add sections: color switcher buttons, camera preset buttons, annotations toggle
+ button. Props for handlers and active states.
+- App.tsx: state colorPreset, annotationsVisible, selectedAnnotation; wire handlers
+; detail card in overlay.
+- App.css: styles for new controls, hotspot markers, detail card.
+
+Hotspot with drei Html: `import { Html } from '@react-three/drei'`. Html renders DOM
+ overlaying canvas; pointer-events auto. Toggle visible by conditional render.
+
+Positions: compute in Hotspots component after model ready. Use useThree scene? We
+ can access sceneState.modelRoot. Compute:
+
+```
+const anchors = useMemo(() => ANNOTATION_TARGETS.map(t => {
+  const root = sceneState.modelRoot;
+  const node = root?.getObjectByName(t.targetNode);
+  if (!node) return null;
+  root.updateMatrixWorld(true);
+  const box = new THREE.Box3().setFromObject(node);
+  const center = box.getCenter(new THREE.Vector3());
+  // convert world -> model-root local (Hotspots rendered inside same offset group)
+  const rootPos = root.getWorldPosition(new THREE.Vector3());
+  center.sub(rootPos);
+  return { ...t, position: [center.x, center.y, center.z] };
+}), [annotationsReadyDep]);
+```
+
+Hmm, Hotspots needs re-render once model loaded. RobotArmModel renders inside Susp
+ense; App knows loadState 'ready' when model mounted. Render `<Hotspots>` inside the same group in
+ RobotArmModel, gated by annotationsVisible prop; group already has offset. But Robot
+ArmModel is inside SceneViewer which needs props: annotationsVisible, onHotspotClick
+. Pass through from App → SceneViewer → RobotArmModel. Fine.
+
+Actually simpler: render Hotspots as sibling of primitive within the group; it computes
+ anchors via sceneState.modelRoot (which is the model itself, passed as prop to avoid scene
+State dependency timing). Pass `modelRoot` prop.
+
+Detail card: on hotspot click, set selected annotation → render card in overlay with data-testid="
+annotation-detail", showing part description. Clicking hotspot → display. Also allow
+ close.
+
+Camera presets implementation in sceneState:
+
+```
+export type CameraPresetName = 'front'|'side'|'top';
+export function applyCameraPreset(name: CameraPresetName): void {
+  const {camera, controls} = sceneState;
+  if (!camera || !controls) return;
+  const target = sceneState.defaultTarget;
+  const dist = camera.position.distanceTo(target); // or default distance
+  const d = sceneState.defaultCameraPos.distanceTo(sceneState.defaultTarget) || 5
+;
+  ...
+```
+
+Use default distance d. positions:
+front: (target.x, target.y + d*0.15, target.z + d)
+side: (target.x + d, target.y + d*0.15, target.z)
+top: (target.x, target.y + d, target.z + 0.001*d) — need slight z offset to avoid gim
+bal weirdness with OrbitControls; also for camera.lookAt set up. Set camera.position,
+ controls.target.copy(target), controls.update(). Also camera.up stays default. Top
+ with slight offset keeps distinct view.
+
+Damping: same trick as applyDefaultFraming: disable damping, update, restore. Ref
+actor a helper `setCameraPose(camera, controls, position)`.
+
+Color preset:
+
+```
+export const COLOR_PRESETS = {
+  orange: '#e85d04',
+  charcoal: '#2b2d42',
+  sage: '#4f772d',
+} as const;
+export type ColorPresetName = keyof typeof COLOR_PRESETS;
+export const PAINTABLE_NODES = ['robot_turret','robot_arm_lower','robot_arm_upper'];
+
+export function applyColorPreset(name: ColorPresetName): void {
+  const root = sceneState.modelRoot;
+  if (!root) return;
+  const hex = COLOR_PRESETS[name];
+  for (const nodeName of PAINTABLE_NODES) {
+    root.getObjectByName(nodeName)?.traverse?.(obj => {... set color on meshes...});
+  }
+}
+```
+
+Careful: getObjectByName returns node; traverse covers descendants. For each mesh
+ material(s) set color.set(hex). But must only affect those nodes and their children
+ (safe). Set material.color if exists; also material.needsUpdate? not needed for color.
+
+Hmm — but wait: do nodes named exactly 'robot_turret' exist as meshes or parents? Spec
+ says meshes "robot_turret" etc. Fine, traverse handles both.
+
+Note: cloning in RobotArmModel clones materials already, good.
+
+If color applied before model loads? Buttons only useful after load; also store sceneState.pending
+ColorPreset? Simpler: also record sceneState.colorPreset = name always, and in Robot
+ArmModel mount effect reapply if set. Keep simple: applyColorPreset stores in sceneState.current
+ColorPreset; RobotArmModel effect after mount applies sceneState.currentColorPreset if non
+-null. Default initial state: none selected? Give initial state 'orange' as active
+ default? Spec doesn't say default. Keep default null (no preset selected initially
+), fine.
+
+Annotations in sceneState: on toggle, set sceneState.annotations = ANNOTATIONS.map(a
+ => ({id, targetNode, visible: annotationsVisible})). Also on mount set. Do it in App
+ effect.
+
+Camera preset buttons also update sceneState? Not required.
+
+Let me write code.
+
+Files to edit:
+1. sceneState.ts — add presets, annotations defs, functions.
+2. types/debug.ts — no change needed (getActiveAnnotations already).
+3. Hotspots.tsx new component.
+4. SceneViewer.tsx — pass props through, render Hotspots.
+5. ControlPanel.tsx — new controls.
+6. App.tsx — state and wiring.
+7. App.css — styles.
+
+Write Hotspots with drei Html:
+
+```
+import { useMemo } from 'react';
+import * as THREE from 'three';
+import { Html } from '@react-three/drei';
+import { ANNOTATION_TARGETS, AnnotationDef } from '../scene/sceneState';
+
+export function Hotspots({modelRoot, onSelect}:{modelRoot: THREE.Object3D; onSelect:(
+a: AnnotationDef)=>void}) {
+  const anchors = useMemo(() => {
+    modelRoot.updateMatrixWorld(true);
+    const rootPos = modelRoot.getWorldPosition(new THREE.Vector3());
+    return ANNOTATION_TARGETS.map(t => {
+      const node = modelRoot.getObjectByName(t.targetNode);
+      if (!node) return null;
+      const box = new THREE.Box3().setFromObject(node);
+      const center = box.getCenter(new THREE.Vector3()).sub(rootPos);
+      return { def: t, position: center };
+    }).filter(Boolean);
+  }, [modelRoot]);
+  return <>{anchors.map(a => (
+    <Html key={a!.def.id} position={a!.position} center distanceFactor={8} zIndex
+Range={[10,0]}>
+      <button data-testid={`hotspot-${a!.def.id}`} className="hotspot-pin" onClick={() =>
+ onSelect(a!.def)} ...>
+```
+
+Wait — hotspot testids: `data-testid="hotspot-ann-base"` = `hotspot-${id}`. Yes: id
+ 'ann-base'.
+
+Html inside the offset group: position prop is local coordinates relative to group; but
+ Html positions use world? Html uses object's world matrix — as a child of the group its
+ world position includes offset, so local coords relative to group = local center relative
+ model root. Good since I subtract rootPos.
+
+distanceFactor scales the marker with distance; or omit and fixed size. Use distance
+Factor={6} maybe. Keep simple: no distanceFactor → constant screen size. Fine.
+
+Label text on pin: show label? Spec says Label "Pedestal Base" etc. Show label in the
+ pin. Good.
+
+Also update hotspot only rendered when annotationsVisible.
+
+Now write the code.
+
+App.tsx new state:
+- colorPreset: ColorPresetName | null
+- annotationsVisible: boolean
+- selectedAnnotation: AnnotationDef | null
+
+Handlers:
+- handleColorPreset(name): applyColorPreset(name); setColorPreset(name).
+- handleToggleAnnotations: next = !visible; setAnnotationsVisible(next); setAnnotations
+(next); if(!next) setSelectedAnnotation(null)? Keep card? Hide is fine.
+- onSelectHotspot(def): setSelectedAnnotation(def).
+- camera presets: handleCameraPreset(name) → applyCameraPreset(name).
+
+Annotation visibility sync effect: on annotationsVisible change set sceneState.annotations =
+ ANNOTATION_TARGETS.map(...{id,targetNode,visible:annotationsVisible}). Also initial mount set
+.
+
+Pass to SceneViewer: annotationsVisible, onHotspotSelect. RobotArmModel renders Hotspots when
+ annotationsVisible && modelRoot ready.
+
+Detail card rendering in overlay: absolute top-right card with title label, description, close
+ button.
+
+Now ControlPanel props: onColorPreset(preset), activeColorPreset, onToggleAnnotations,
+ annotationsVisible, onCameraPreset(preset). Add sections with testids: wrapper data-testid="color
+-switcher", buttons color-preset-orange/charcoal/sage; cam presets in a section data
+-testid maybe "camera-presets" (not specified but fine); toggle-annotations-btn.
+
+CSS additions.
+
+Camera preset geometry: use default framing distance d = defaultCameraPos.distanceTo
+(defaultTarget). Positions:
+- front: target + (0, 0.18d, d)
+- side: target + (d, 0.18d, 0)
+- top: target + (0, d, 0.02d)? Actually for OrbitControls top view straight down works if
+ camera.up stays (0,1,0) — OrbitControls handles polar clamp; polar angle 0 exactly
+ might cause issues, offset slightly: (0, d, 0.055d)? Let's do (0, d*0.98, d*0.2) —
+ mostly top. Distinct unobstructed viewpoint. Fine.
+
+Set also controls min/max distance clamp: d might be < minDistance? minDistance =
+ maxDim*0.5, d = maxDim*2.1. fine.
+
+Write sceneState additions.
+∴ Thought for 20s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+I have full context. Now I'll implement the three features. Starting with sceneState.ts:
+────────────────────────────────────────
+
+🔧 Patch src/scene/sceneState.ts
+│ src/scene/sceneState.ts
+│ @@ -9,6 +9,62 @@
+│    targetNode: string;
+│    visible: boolean;
+│  }
+│ +
+│ +/* ---------- Evolution 01: presets & annotations ---------- */
+│ +
+│ +export const COLOR_PRESETS = {
+│ +  orange: '#e85d04',
+│ +  charcoal: '#2b2d42',
+│ +  sage: '#4f772d',
+│ +} as const;
+│ +
+│ +export type ColorPresetName = keyof typeof COLOR_PRESETS;
+│ +
+│ +/** Only these meshes are repaintable by the color switcher. */
+│ +export const PAINTABLE_NODES = [
+│ +  'robot_turret',
+│ +  'robot_arm_lower',
+│ +  'robot_arm_upper',
+│ +] as const;
+│ +
+│ +export interface AnnotationDef {
+│ +  id: string;
+│ +  targetNode: string;
+│ +  label: string;
+│ +  description: string;
+│ +}
+│ +
+│ +export const ANNOTATION_TARGETS: AnnotationDef[] = [
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'robot_base',
+│ +    label: 'Pedestal Base',
+│ +    description:
+│ +      'The fixed pedestal base anchors the manipulator to the work cell floor. ' +
+│ +      'It carries the turret rotation axis and supports the full arm payload, ' +
+│ +      'with mounting points for cable glands and service access.',
+│ +  },
+│ +  {
+│ +    id: 'ann-elbow',
+│ +    targetNode: 'robot_joint_elbow',
+│ +    label: 'Elbow Actuator',
+│ +    description:
+│ +      'The elbow actuator drives the forearm segment around its horizontal axis. ' +
+│ +      'Its integrated joint motor and encoder pair provide torque feedback ' +
+│ +      'for precise mid-arm trajectory control.',
+│ +  },
+│ +  {
+│ +    id: 'ann-wrist',
+│ +    targetNode: 'robot_wrist',
+│ +    label: 'Wrist & Gripper Mount',
+│ +    description:
+│ +      'The wrist mechanism orients the tool head with fine pitch and roll ' +
+│ +      'adjustment, ending in the two-finger gripper mount used to pick ' +
+│ +      'and place payloads.',
+│ +  },
+│ +];
+│ +
+│ +export type CameraPresetName = 'front' | 'side' | 'top';
+│
+│  export interface SceneState {
+│    camera: THREE.Camera | null;
+🔧 Patch src/scene/sceneState.ts
+│ src/scene/sceneState.ts
+│ @@ -78,6 +78,7 @@
+│    loaded: boolean;
+│    lastError: string | null;
+│    annotations: SceneAnnotation[];
+│ +  colorPreset: ColorPresetName | null;
+│  }
+│
+│  export const sceneState: SceneState = {
+│ @@ -92,6 +93,7 @@
+│    loaded: false,
+│    lastError: null,
+│    annotations: [],
+│ +  colorPreset: null,
+│  };
+│
+│  /**
+
+────────────────────────────────────────
+☤ Hermes
+Now add the action functions (color preset, annotation visibility, camera preset) and refactor the camera-pose helper:
+────────────────────────────────────────
+
+🔧 Patch src/scene/sceneState.ts
+│ src/scene/sceneState.ts
+│ @@ -143,6 +143,86 @@
+│  }
+│
+│  /**
+│ + * Move the camera + controls to an arbitrary pose while clearing residual
+│ + * OrbitControls damping velocity first (same trick as reset).
+│ + */
+│ +function setCameraPose(position: THREE.Vector3, target: THREE.Vector3): void {
+│ +  const { camera, controls } = sceneState;
+│ +  if (controls) {
+│ +    const dampingEnabled = controls.enableDamping;
+│ +    controls.enableDamping = false;
+│ +    controls.update();
+│ +    controls.enableDamping = dampingEnabled;
+│ +
+│ +    controls.minDistance = sceneState.minDistance;
+│ +    controls.maxDistance = sceneState.maxDistance;
+│ +    controls.target.copy(target);
+│ +  }
+│ +  if (camera) {
+│ +    camera.position.copy(position);
+│ +    camera.lookAt(target);
+│ +  }
+│ +  if (controls) controls.update();
+│ +}
+│ +
+│ +/**
+│ + * Apply an industrial finish preset to the paintable meshes
+│ + * (`robot_turret`, `robot_arm_lower`, `robot_arm_upper`) only.
+│ + */
+│ +export function applyColorPreset(preset: ColorPresetName): void {
+│ +  sceneState.colorPreset = preset;
+│ +  const root = sceneState.modelRoot;
+│ +  if (!root) return;
+│ +  const hex = COLOR_PRESETS[preset];
+│ +  for (const nodeName of PAINTABLE_NODES) {
+│ +    const node = root.getObjectByName(nodeName);
+│ +    if (!node) continue;
+│ +    node.traverse((obj) => {
+│ +      const mesh = obj as THREE.Mesh;
+│ +      if (!mesh.isMesh) return;
+│ +      const materials = Array.isArray(mesh.material)
+│ +        ? mesh.material
+│ +        : [mesh.material];
+│ +      for (const material of materials) {
+│ +        if (material && 'color' in material) {
+│ +          (material as THREE.MeshStandardMaterial).color.set(hex);
+│ +        }
+│ +      }
+│ +    });
+│ +  }
+│ +}
+│ +
+│ +/** Sync the debug store's annotation list with the current visibility. */
+│ +export function setAnnotationsVisible(visible: boolean): void {
+│ +  sceneState.annotations = ANNOTATION_TARGETS.map((a) => ({
+│ +    id: a.id,
+│ +    targetNode: a.targetNode,
+│ +    visible,
+│ +  }));
+│ +}
+│ +
+│ +/** Move the camera to a named viewpoint (front / side / top). */
+│ +export function applyCameraPreset(preset: CameraPresetName): void {
+│ +  if (!sceneState.camera) return;
+│ +  const target = sceneState.defaultTarget;
+│ +  const dist = sceneState.defaultCameraPos.distanceTo(target) || 5;
+│ +  const elev = dist * 0.18;
+│ +  const position = new THREE.Vector3();
+│ +  switch (preset) {
+│ +    case 'front':
+│ +      position.set(target.x, target.y + elev, target.z + dist);
+│ +      break;
+│ +    case 'side':
+│ +      position.set(target.x + dist, target.y + elev, target.z);
+│ +      break;
+│ +    case 'top':
+│ +      position.set(target.x, target.y + dist * 0.95, target.z + dist * 0.28);
+│ +      break;
+│ … omitted 8 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+Also update getActiveAnnotations comment (V0 comment). Minor — update it. Also `applyDefault
+Framing` exists; fine.
+
+Now Hotspots component.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Now the Hotspots component:
+────────────────────────────────────────
+
+✍️ Write src/components/Hotspots.tsx  0.1s
+│ src/components/Hotspots.tsx
+│ @@ -0,0 +1,68 @@
+│ +import { useMemo } from 'react';
+│ +import * as THREE from 'three';
+│ +import { Html } from '@react-three/drei';
+│ +import {
+│ +  ANNOTATION_TARGETS,
+│ +  type AnnotationDef,
+│ +} from '../scene/sceneState';
+│ +
+│ +export interface HotspotsProps {
+│ +  /** The cloned model root; hotspots are anchored to its named nodes. */
+│ +  modelRoot: THREE.Object3D;
+│ +  onSelect: (annotation: AnnotationDef) => void;
+│ +}
+│ +
+│ +interface Anchor {
+│ +  def: AnnotationDef;
+│ +  position: THREE.Vector3;
+│ +}
+│ +
+│ +/**
+│ + * Renders clickable 3D hotspot pins anchored to the world center of each
+│ + * annotation target node. The pins live in the same offset group as the
+│ + * model, so positions are computed in model-root local space.
+│ + */
+│ +export function Hotspots({ modelRoot, onSelect }: HotspotsProps) {
+│ +  const anchors = useMemo<Anchor[]>(() => {
+│ +    modelRoot.updateMatrixWorld(true);
+│ +    const rootPos = modelRoot.getWorldPosition(new THREE.Vector3());
+│ +    const result: Anchor[] = [];
+│ +    for (const def of ANNOTATION_TARGETS) {
+│ +      const node = modelRoot.getObjectByName(def.targetNode);
+│ +      if (!node) continue;
+│ +      const box = new THREE.Box3().setFromObject(node);
+│ +      const center = box
+│ +        .getCenter(new THREE.Vector3())
+│ +        .sub(rootPos);
+│ +      result.push({ def, position: center });
+│ +    }
+│ +    return result;
+│ +  }, [modelRoot]);
+│ +
+│ +  return (
+│ +    <>
+│ +      {anchors.map(({ def, position }) => (
+│ +        <Html
+│ +          key={def.id}
+│ +          position={position}
+│ +          center
+│ +          zIndexRange={[15, 0]}
+│ +        >
+│ +          <button
+│ +            type="button"
+│ +            className="hotspot-pin"
+│ +            data-testid={`hotspot-${def.id}`}
+│ +            title={def.label}
+│ +            onClick={(e) => {
+│ +              e.stopPropagation();
+│ +              onSelect(def);
+│ +            }}
+│ +          >
+│ +            <span className="hotspot-dot" aria-hidden="true" />
+│ +            <span className="hotspot-label">{def.label}</span>
+│ +          </button>
+│ +        </Html>
+│ +      ))}
+│ +    </>
+│ +  );
+│ +}
+
+────────────────────────────────────────
+Wait: Html uses world position of the group — I subtract rootPos (which is offset
+). But Html is rendered as child of group at [position], whose world pos = group position (
+offset) + position. Model root world pos = offset (since primitive inside group).
+ So node world center - offset = local center relative model. Html placed at that
+ local position inside group → world = offset + local = node world center. Correct.
+
+Now SceneViewer: add annotationsVisible, onHotspotSelect props, and apply pending
+ colorPreset on mount. Also update RobotArmModel mount effect to reapply sceneState
+.colorPreset (in case user clicked before load — buttons could be clicked while loading; overlay covers
+ screen during loading though pointer-events? loading-overlay is separate sibling of overlay
+-ui, covers full screen, blocks. But retry remounts scene — modelRoot replaced; color
+ preset should be reapplied. Yes, needed for retry path.)
+
+Edit SceneViewer.
+∴ Thought for 1s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Now wire SceneViewer:
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -3,7 +3,9 @@
+│  import { Canvas, useThree } from '@react-three/fiber';
+│  import { ContactShadows, OrbitControls, useGLTF } from '@react-three/drei';
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
+│ -import { GLB_URL, applyDefaultFraming, sceneState } from '../scene/sceneState';
+│ +import { GLB_URL, applyColorPreset, applyDefaultFraming, sceneState } from '../scene/sceneState';
+│ +import { Hotspots } from './Hotspots';
+│ +import type { AnnotationDef } from '../scene/sceneState';
+│
+│  const BG_COLOR = '#F3F4F6';
+│
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -14,7 +14,15 @@
+│   * future mutations never leak back into the cached asset or sibling
+│   * meshes, then frames the model and reports readiness.
+│   */
+│ -function RobotArmModel({ onReady }: { onReady: () => void }) {
+│ +function RobotArmModel({
+│ +  onReady,
+│ +  annotationsVisible,
+│ +  onHotspotSelect,
+│ +}: {
+│ +  onReady: () => void;
+│ +  annotationsVisible: boolean;
+│ +  onHotspotSelect: (annotation: AnnotationDef) => void;
+│ +}) {
+│    const gltf = useGLTF(GLB_URL);
+│    const camera = useThree((s) => s.camera);
+│    const controls = useThree((s) => s.controls) as OrbitControlsImpl | null;
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -77,6 +77,9 @@
+│      sceneState.modelRoot = model;
+│      sceneState.loaded = true;
+│      sceneState.lastError = null;
+│ +    // Re-apply any paint finish chosen before this model instance mounted
+│ +    // (e.g. after an error retry remounts the scene).
+│ +    if (sceneState.colorPreset) applyColorPreset(sceneState.colorPreset);
+│      onReady();
+│
+│      return () => {
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -91,6 +91,9 @@
+│    return (
+│      <group position={[framing.offset.x, framing.offset.y, framing.offset.z]}>
+│        <primitive object={model} />
+│ +      {annotationsVisible && (
+│ +        <Hotspots modelRoot={model} onSelect={onHotspotSelect} />
+│ +      )}
+│      </group>
+│    );
+│  }
+
+────────────────────────────────────────
+Also need useEffect dependency list — annotationsVisible/onHotspotSelect aren't in
+ the model effect deps (they aren't used in effect). Fine.
+
+Now update SceneViewerProps and the export component.
+∴ Thought for 1s
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -125,10 +125,17 @@
+│
+│  export interface SceneViewerProps {
+│    resetSignal: number;
+│ +  annotationsVisible: boolean;
+│ +  onHotspotSelect: (annotation: AnnotationDef) => void;
+│    onReady: () => void;
+│  }
+│
+│ -export function SceneViewer({ resetSignal, onReady }: SceneViewerProps) {
+│ +export function SceneViewer({
+│ +  resetSignal,
+│ +  annotationsVisible,
+│ +  onHotspotSelect,
+│ +  onReady,
+│ +}: SceneViewerProps) {
+│    return (
+│      <div className="canvas-container" data-testid="scene-canvas">
+│        <Canvas
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -169,7 +169,11 @@
+│          <directionalLight position={[-8, 5, -6]} intensity={0.7} />
+│
+│          <Suspense fallback={null}>
+│ -          <RobotArmModel onReady={onReady} />
+│ +          <RobotArmModel
+│ +            onReady={onReady}
+│ +            annotationsVisible={annotationsVisible}
+│ +            onHotspotSelect={onHotspotSelect}
+│ +          />
+│          </Suspense>
+│
+│          <ContactShadows
+
+────────────────────────────────────────
+☤ Hermes
+Now the ControlPanel with the three new sections:
+────────────────────────────────────────
+
+✍️ Write src/components/ControlPanel.tsx  0.1s
+│ src/components/ControlPanel.tsx
+│ @@ -1,5 +1,16 @@
+│ +import {
+│ +  COLOR_PRESETS,
+│ +  type CameraPresetName,
+│ +  type ColorPresetName,
+│ +} from '../scene/sceneState';
+│ +
+│  export interface ControlPanelProps {
+│    onResetCamera: () => void;
+│ +  activeColorPreset: ColorPresetName | null;
+│ +  onColorPreset: (preset: ColorPresetName) => void;
+│ +  annotationsVisible: boolean;
+│ +  onToggleAnnotations: () => void;
+│ +  onCameraPreset: (preset: CameraPresetName) => void;
+│  }
+│
+│  const TITLE = 'Articulated Robot Arm';
+│ @@ -8,9 +19,36 @@
+│    'A six-degree-of-freedom articulated manipulator. A rotating turret and ' +
+│    'shoulder/elbow joints swing the lower and upper arm segments, a wrist ' +
+│    'mechanism orients the tool head, and a two-finger gripper picks and places ' +
+│ - 'payloads. Drag to orbit, scroll to zoom, and right-drag to pan.';
+│ +  'payloads. Drag to orbit, scroll to zoom, and right-drag to pan.';
+│
+│ -export function ControlPanel({ onResetCamera }: ControlPanelProps) {
+│ +const COLOR_PRESETS_UI: Array<{
+│ +  preset: ColorPresetName;
+│ +  name: string;
+│ +  testId: string;
+│ +}> = [
+│ +  { preset: 'orange', name: 'Industrial Orange', testId: 'color-preset-orange' },
+│ +  { preset: 'charcoal', name: 'Stealth Charcoal', testId: 'color-preset-charcoal' },
+│ +  { preset: 'sage', name: 'Olive Green', testId: 'color-preset-sage' },
+│ +];
+│ +
+│ +const CAMERA_PRESETS: Array<{
+│ +  preset: CameraPresetName;
+│ +  name: string;
+│ +  testId: string;
+│ +}> = [
+│ +  { preset: 'front', name: 'Front', testId: 'cam-preset-front' },
+│ +  { preset: 'side', name: 'Side', testId: 'cam-preset-side' },
+│ +  { preset: 'top', name: 'Top', testId: 'cam-preset-top' },
+│ +];
+│ +
+│ +export function ControlPanel({
+│ +  onResetCamera,
+│ +  activeColorPreset,
+│ +  onColorPreset,
+│ +  annotationsVisible,
+│ +  onToggleAnnotations,
+│ +  onCameraPreset,
+│ +}: ControlPanelProps) {
+│    return (
+│      <div className="overlay-ui">
+│        <aside className="info-panel" data-testid="info-panel">
+│ @@ -20,6 +58,68 @@
+│        </aside>
+│
+│        <div className="controls-bar">
+│ +        <div
+│ +          className="control-section color-switcher"
+│ +          data-testid="color-switcher"
+│ +        >
+│ +          <span className="control-section-title">Coating Finish</span>
+│ +          <div className="control-buttons">
+│ +            {COLOR_PRESETS_UI.map(({ preset, name, testId }) => (
+│ +              <button
+│ +                key={preset}
+│ +                type="button"
+│ +                className={
+│ +                  'btn btn-swatch' +
+│ +                  (activeColorPreset === preset ? ' btn-active' : '')
+│ +                }
+│ +                data-testid={testId}
+│ +                aria-pressed={activeColorPreset === preset}
+│ +                onClick={() => onColorPreset(preset)}
+│ +              >
+│ +                <span
+│ … omitted 46 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+☤ Hermes
+Now App.tsx:
+────────────────────────────────────────
+
+✍️ Write src/App.tsx
+│ src/App.tsx
+│ @@ -3,7 +3,17 @@
+│  import { SceneViewer } from './components/SceneViewer';
+│  import { ControlPanel } from './components/ControlPanel';
+│  import { ErrorBoundary } from './components/ErrorBoundary';
+│ -import { GLB_URL, createSceneDebug, sceneState } from './scene/sceneState';
+│ +import {
+│ +  GLB_URL,
+│ +  applyCameraPreset,
+│ +  applyColorPreset,
+│ +  createSceneDebug,
+│ +  sceneState,
+│ +  setAnnotationsVisible,
+│ +  type AnnotationDef,
+│ +  type CameraPresetName,
+│ +  type ColorPresetName,
+│ +} from './scene/sceneState';
+│  import './App.css';
+│
+│  type LoadState = 'loading' | 'ready' | 'error';
+│ @@ -12,6 +22,10 @@
+│    const [loadState, setLoadState] = useState<LoadState>('loading');
+│    const [resetSignal, setResetSignal] = useState(0);
+│    const [retryToken, setRetryToken] = useState(0);
+│ +  const [colorPreset, setColorPreset] = useState<ColorPresetName | null>(null);
+│ +  const [annotationsVisible, setAnnotationsVisibleState] = useState(false);
+│ +  const [selectedAnnotation, setSelectedAnnotation] =
+│ +    useState<AnnotationDef | null>(null);
+│
+│    // Install the mandatory debug contract as soon as the app mounts and
+│    // keep it live for the whole session.
+│ @@ -21,6 +35,11 @@
+│        delete window.__SCENE_DEBUG__;
+│      };
+│    }, []);
+│ +
+│ +  // Keep the debug store's annotation list in sync with visibility.
+│ +  useEffect(() => {
+│ +    setAnnotationsVisible(annotationsVisible);
+│ +  }, [annotationsVisible]);
+│
+│    const handleReady = useCallback(() => {
+│      setLoadState('ready');
+│ @@ -32,7 +51,29 @@
+│    }, []);
+│
+│    const handleResetCamera = useCallback(() => {
+│ +    setSelectedAnnotation(null);
+│      setResetSignal((s) => s + 1);
+│ +  }, []);
+│ +
+│ +  const handleColorPreset = useCallback((preset: ColorPresetName) => {
+│ +    applyColorPreset(preset);
+│ +    setColorPreset(preset);
+│ +  }, []);
+│ +
+│ +  const handleToggleAnnotations = useCallback(() => {
+│ +    setAnnotationsVisibleState((v) => {
+│ +      const next = !v;
+│ +      if (!next) setSelectedAnnotation(null);
+│ +      return next;
+│ +    });
+│ +  }, []);
+│ +
+│ +  const handleHotspotSelect = useCallback((annotation: AnnotationDef) => {
+│ +    setSelectedAnnotation(annotation);
+│ +  }, []);
+│ +
+│ +  const handleCameraPreset = useCallback((preset: CameraPresetName) => {
+│ +    applyCameraPreset(preset);
+│    }, []);
+│
+│    const handleRetry = useCallback(() => {
+│ @@ -50,6 +91,8 @@
+│          <SceneViewer
+│            key={retryToken}
+│            resetSignal={resetSignal}
+│ +          annotationsVisible={annotationsVisible}
+│ +          onHotspotSelect={handleHotspotSelect}
+│            onReady={handleReady}
+│ … omitted 46 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+☤ Hermes
+Add the CSS for new controls, hotspots and detail card:
+────────────────────────────────────────
+
+🔧 Patch src/App.css
+│ src/App.css
+│ @@ -187,6 +187,181 @@
+│
+│  /* ---------- Responsive ---------- */
+│
+│ +/* ---------- Evolution 01 controls ---------- */
+│ +
+│ +.control-section {
+│ +  display: flex;
+│ +  flex-direction: column;
+│ +  gap: 6px;
+│ +  padding: 10px 14px;
+│ +  border-radius: 12px;
+│ +  background: rgba(255, 255, 255, 0.92);
+│ +  backdrop-filter: blur(8px);
+│ +  box-shadow: 0 10px 25px rgba(15, 23, 42, 0.12);
+│ +  border: 1px solid rgba(15, 23, 42, 0.06);
+│ +}
+│ +
+│ +.control-section-title {
+│ +  font-size: 11px;
+│ +  font-weight: 600;
+│ +  letter-spacing: 0.08em;
+│ +  text-transform: uppercase;
+│ +  color: #6b7280;
+│ +}
+│ +
+│ +.control-buttons {
+│ +  display: flex;
+│ +  gap: 8px;
+│ +  flex-wrap: wrap;
+│ +}
+│ +
+│ +.btn-secondary {
+│ +  color: #1f2937;
+│ +  background: #ffffff;
+│ +}
+│ +
+│ +.btn-secondary:hover {
+│ +  background: #eef2f7;
+│ +}
+│ +
+│ +.btn-active {
+│ +  box-shadow: 0 0 0 2px #2563eb inset, 0 6px 14px rgba(15, 23, 42, 0.18);
+│ +}
+│ +
+│ +.btn-swatch {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 7px;
+│ +}
+│ +
+│ +.swatch-dot {
+│ +  width: 12px;
+│ +  height: 12px;
+│ +  border-radius: 50%;
+│ +  border: 1px solid rgba(15, 23, 42, 0.25);
+│ +  flex: none;
+│ +}
+│ +
+│ +/* ---------- 3D hotspots ---------- */
+│ +
+│ +.hotspot-pin {
+│ +  display: inline-flex;
+│ +  align-items: center;
+│ +  gap: 7px;
+│ +  padding: 5px 11px 5px 6px;
+│ +  border: 1px solid rgba(255, 255, 255, 0.65);
+│ +  border-radius: 999px;
+│ +  background: rgba(17, 24, 39, 0.82);
+│ +  color: #f9fafb;
+│ +  font: 600 12px/1.2 system-ui, sans-serif;
+│ +  cursor: pointer;
+│ +  white-space: nowrap;
+│ +  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.35);
+│ +  transition: background 0.15s ease, transform 0.1s ease;
+│ +}
+│ +
+│ +.hotspot-pin:hover {
+│ +  background: rgba(37, 99, 235, 0.9);
+│ … omitted 103 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+Note: I named state setter setAnnotationsVisible colliding with imported setAnnotationsVisible function
+ — in App.tsx I imported setAnnotationsVisible from sceneState and also declared useState
+ setter as setAnnotationsVisibleState. Good, no collision. But inside useEffect I call set
+AnnotationsVisible(annotationsVisible) — that's the imported function. OK.
+
+Also `getActiveAnnotations` comment in sceneState says "V0: annotations are not interactive yet
+." — update. Also controls-bar will grow; add flex-wrap. Build now.
+∴ Thought for 2s
+────────────────────────────────────────
+
+🔧 Patch src/scene/sceneState.ts
+│ src/scene/sceneState.ts
+│ @@ -262,7 +262,6 @@
+│        return `#${stdMaterial.color.getHexString()}`;
+│      },
+│      getActiveAnnotations: () => {
+│ -      // V0: annotations are not interactive yet.
+│        return sceneState.annotations.map((a) => ({ ...a }));
+│      },
+│      isModelLoaded: () => sceneState.loaded,
+🔧 Patch src/App.css
+│ src/App.css
+│ @@ -71,6 +71,8 @@
+│    bottom: 16px;
+│    right: 16px;
+│    display: flex;
+│ +  align-items: flex-end;
+│ +  flex-wrap: wrap;
+│    gap: 8px;
+│  }
+│
+💻 $ npm run build  1.2s
+
+────────────────────────────────────────
+Build passes. Also run lint quickly to keep code clean (not strictly required but
+ cheap).
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Build passes with zero errors. Quick lint check too:
+────────────────────────────────────────
+
+💻 $ npm run lint  1.0s
+
+────────────────────────────────────────
+Done. Summarize briefly.
+∴ Thought for 0s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+Done. npm run build (tsc -b + vite) and npm run lint both pass with zero errors.
+
+What was added:
+
+1. Color switcher — src/components/ControlPanel.tsx now has a data-testid="color-switcher" section with color-preset-orange / color-preset-charcoal / color-preset-sage buttons (#e85d04 / #2b2d42 / #4f772d). applyColorPreset() in src/scene/sceneState.ts repaints only robot_turret, robot_arm_lower, robot_arm_upper (materials were already cloned per-mesh in V0, so this never leaks into the cached GLTF). __SCENE_DEBUG__.getNodeMaterialColor() reads the live material, so it reflects the new hex immediately; the chosen preset is also re-applied if the model remounts (error-retry path).
+
+2. Annotations — toggle-annotations-btn toggles hotspots rendered by the new src/components/Hotspots.tsx (drei Html pins anchored to each node's bounding-box world center: robot_base/robot_joint_elbow/robot_wrist). Pins carry data-testid="hotspot-ann-base|ann-elbow|ann-wrist"; clicking one opens a data-testid="annotation-detail" card in the overlay with id, label, target node, and description. sceneState.annotations is synced on toggle so getActiveAnnotations() returns { id, targetNode, visible }[] accurately.
+
+3. Camera presets — cam-preset-front / cam-preset-side / cam-preset-top call applyCameraPreset() in sceneState, which moves camera + OrbitControls target (clearing damping velocity first, same as V0 reset) to three distinct viewpoints around the default framing distance.
+
+All V0 contracts (__SCENE_DEBUG__ handle, scene-canvas, loading-indicator, reset-camera-btn, info-panel, error/retry flow) are unchanged.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-a7c886f306daff2021ea0fee0b6e0e4ff35c25f19aedc985baaea50a69412953
+
+Session:        local-a7c886f306daff2021ea0fee0b6e0e4ff35c25f19aedc985baaea50a69412953
+Duration:       1m 18s
+Messages:       47 (1 user, 45 tool calls)

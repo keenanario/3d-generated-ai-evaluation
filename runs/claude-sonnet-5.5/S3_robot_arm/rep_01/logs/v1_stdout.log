@@ -1,0 +1,646 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S3: Articulated Robot Arm)
+
+## Objective
+Extend the V0 Robot Arm viewer with per-part industrial coating color customization, 3D hotspot annotations, and camera view presets. All V0 features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 industrial finish presets:
+     - Industrial Orange (`#e85d04`) — button `data-testid="color-preset-orange"`
+     - Stealth Charcoal (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Olive Green (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`robot_turret`**, **`robot_arm_lower`**, and **`robot_arm_upper`**. Do NOT alter `robot_base`, `robot_joint_shoulder`, `robot_joint_elbow`, `robot_wrist`, `robot_gripper_left`, or `robot_gripper_right`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of these GLB nodes:
+     - `robot_base` — ID: `ann-base`, Label: `"Pedestal Base"` (`data-testid="hotspot-ann-base"`)
+     - `robot_joint_elbow` — ID: `ann-elbow`, Label: `"Elbow Actuator"` (`data-testid="hotspot-ann-elbow"`)
+     - `robot_wrist` — ID: `ann-wrist`, Label: `"Wrist & Gripper Mount"` (`data-testid="hotspot-ann-wrist"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top (`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+✗ $ git ls-files | grep -v node_modules + 2 commands [exit 1]
+💻 $ cat src/App.tsx src/debugStore.ts src/types/debug.ts src/components/ControlPanel.tsx src/components/SceneViewer.tsx src/App.css
+
+────────────────────────────────────────
+I'm settling the design: the app will track the color preset, whether annotations are visible, which ann
+otation is selected, and a camera preset signal, with the debug store holding ann
+otation state. I still need the model's node names and geometry sizes to pick camera positions, so I'
+ll check the GLB's node names to confirm the scale.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ python3 - <<'E' import json,struct d=open('robot_arm_ref.glb','rb').read() l=struct.unpack('<I',d[12:16])[0] j=json.loads(d[20:20+l]) for i,n in enumerate(j['nodes']):print(i,n.get('name'),n.get('translation'),n.get('mesh'),n.get('children')) for m in j['materials']:print(m) E [BLOCKED: Command flagged as dangerous (script...]
+✗ $ python3 -c " import json,struct d=open('robot_arm_ref.glb','rb').read() l=struct.unpack('<I',d[12:16])[0] j=json.loads(d[20:20+l]) for i,n in enumerate(j['nodes']):print(i,n.get('name'),n.get('translation'),n.get('mesh'),n.get('children')) for m in j['materials']:print(m) " [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+I'm skipping the exact figures for now and will compute the world bounding box of
+ the nodes at runtime. For the camera presets, the default distance works out to about 1.08
+, so I'm planning front, side, and top views at a distance of 1.1 from the origin.
+
+
+Next I'm placing the annotations with drei Html at the world center of the node's bounding box, comput
+ed before the group offset is applied since the root should sit at the group origin.
+ The hotspot buttons will skip occlusion so they stay clickable, and I'll keep an
+ eye on the pointer events on the wrapping div.
+
+I'm settling on how the annotation visibility flag reports out, and I'll keep the three annotations in
+ the debug output whether they're shown or hidden. The annotation state will live in the debug store, set
+ from an effect in the scene viewer. For the colour presets I'll mutate the material col
+ours on the node's meshes, and I'm trusting the sRGB round trip to hold.
+
+I'm wiring the camera view requests through a single `view` state in App, with a re
+set that sets it back to the default. SceneViewer will take a `viewRequest` prop in
+ place of the old reset signal, and the layout effect will start from the default view on mount.
+ Next I'm adding the annotation detail card to the control panel, with a close button,
+ and tracking the selected hotspot in App, which gets cleared whenever the annotations are hidden.
+ The annotation definitions will live in their own shared module.
+
+∴ Thought for 9s
+────────────────────────────────────────
+
+💻 $ cat <<'E' export interface AnnotationDef { id: string targetNode: string label: string description: string } export const ANNOTATIONS: AnnotationDef[] = [ { id: 'ann-base', targetNode: 'robot_base', label: 'Pedestal Base', description: 'The fixed pedestal that anchors the manipulator to the floor and carries the rotating turret. Its mass and wide footprint keep the arm stable under load.', }, { id: 'ann-elbow', targetNode: 'robot_joint_elbow', label: 'Elbow Actuator', description: 'The elbow joint connects the lower and upper arm links. Its actuator folds and extends the upper arm to set the reach and working height of the tool.', }, { id: 'ann-wrist', targetNode: 'robot_wrist', label: 'Wrist & Gripper Mount', description: 'The wrist orients the end effector and provides the mounting interface for the two-finger gripper that grasps and releases parts.', }, ] export interface ColorPreset { key: 'orange' | 'charcoal' | 'sage' label: string hex: string } export const COLOR_PRESETS: ColorPreset[] = [ { key: 'orange', label: 'Industrial Orange', hex: '#e85d04' }, { key: 'charcoal', label: 'Stealth Charcoal', hex: '#2b2d42' }, { key: 'sage', label: 'Olive Green', hex: '#4f772d' }, ] /** Only these nodes are recolored by the finish presets. */ export const COATED_NODES = ['robot_turret', 'robot_arm_lower', 'robot_arm_upper'] export type CameraPresetName = 'default' | 'front' | 'side' | 'top' export const CAMERA_PRESETS: Record<CameraPresetName, [number, number, number]> = { default: [0.6, 0.4, 0.8], front: [0, 0.25, 1.15], side: [1.15, 0.25, 0], top: [0, 1.2, 0.01], } E python3 - <<'E' E
+
+────────────────────────────────────────
+I'm wondering whether the first cat command actually ran, since the whole command was
+ probably blocked. I'll use write_file instead.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/annotations.ts
+│ src/annotations.ts
+│ @@ -0,0 +1,54 @@
+│ +export interface AnnotationDef {
+│ +  id: string
+│ +  targetNode: string
+│ +  label: string
+│ +  description: string
+│ +}
+│ +
+│ +export const ANNOTATIONS: AnnotationDef[] = [
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'robot_base',
+│ +    label: 'Pedestal Base',
+│ +    description:
+│ +      'The fixed pedestal that anchors the manipulator to the floor and carries the rotating turret. Its mass and wide footprint keep the arm stable under load.',
+│ +  },
+│ +  {
+│ +    id: 'ann-elbow',
+│ +    targetNode: 'robot_joint_elbow',
+│ +    label: 'Elbow Actuator',
+│ +    description:
+│ +      'The elbow joint connects the lower and upper arm links. Its actuator folds and extends the upper arm to set the reach and working height of the tool.',
+│ +  },
+│ +  {
+│ +    id: 'ann-wrist',
+│ +    targetNode: 'robot_wrist',
+│ +    label: 'Wrist & Gripper Mount',
+│ +    description:
+│ +      'The wrist orients the end effector and provides the mounting interface for the two-finger gripper that grasps and releases parts.',
+│ +  },
+│ +]
+│ +
+│ +export interface ColorPreset {
+│ +  key: 'orange' | 'charcoal' | 'sage'
+│ +  label: string
+│ +  hex: string
+│ +}
+│ +
+│ +export const COLOR_PRESETS: ColorPreset[] = [
+│ +  { key: 'orange', label: 'Industrial Orange', hex: '#e85d04' },
+│ +  { key: 'charcoal', label: 'Stealth Charcoal', hex: '#2b2d42' },
+│ +  { key: 'sage', label: 'Olive Green', hex: '#4f772d' },
+│ +]
+│ +
+│ +/** Only these nodes are recolored by the finish presets. */
+│ +export const COATED_NODES = ['robot_turret', 'robot_arm_lower', 'robot_arm_upper']
+│ +
+│ +export type CameraPresetName = 'default' | 'front' | 'side' | 'top'
+│ +
+│ +export const CAMERA_PRESETS: Record<CameraPresetName, [number, number, number]> = {
+│ +  default: [0.6, 0.4, 0.8],
+│ +  front: [0, 0.25, 1.15],
+│ +  side: [1.15, 0.25, 0],
+│ +  top: [0, 1.2, 0.01],
+│ +}
+
+────────────────────────────────────────
+I'm adding an annotationsVisible flag to the debugStore app state, and then I'll write the App component
+.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/App.tsx [Refusing to overwrite /Users/socslab/Document...]
+✗ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/ControlPanel.tsx [Refusing to overwrite /Users/socslab/Document...]
+
+────────────────────────────────────────
+I need to read the file first. I also spotted a stray `void CAMERA_PRESETS` line I left in by
+ mistake, so I'll remove it. Once the files are read, I'll write the changes.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+📖 Read App.tsx
+📖 Read ControlPanel.tsx
+📖 Read SceneViewer.tsx
+📖 Read debugStore.ts
+
+────────────────────────────────────────
+I'm deciding the color should be applied inside a layout effect, since discrete event
+ updates flush synchronously there, so a debug read right after the click will see it.
+ I'm also checking how the hotspot color string gets converted to hex under the default color management.
+
+
+I'm checking that the stored linear color converts back to sRGB correctly on output
+, which it does under the default color management. Next I'm working out the annotation's
+ world center from a cloned scene's bounding box, then placing the HTML label inside the group
+ at that local offset. The annotation visibility flag gets set in a layout effect
+ in the scene viewer, and the camera preset reuses the default target.
+
+∴ Thought for 3s
+────────────────────────────────────────
+
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/App.tsx  0.2s
+│ src/App.tsx
+│ @@ -1,16 +1,50 @@
+│  import { useCallback, useState } from 'react'
+│  import SceneViewer from './components/SceneViewer'
+│  import ControlPanel from './components/ControlPanel'
+│ +import type { CameraPresetName } from './annotations'
+│  import './App.css'
+│
+│ +export interface ViewRequest {
+│ +  name: CameraPresetName
+│ +  n: number
+│ +}
+│ +
+│  export default function App() {
+│ -  const [resetSignal, setResetSignal] = useState(0)
+│ -  const handleReset = useCallback(() => setResetSignal((n) => n + 1), [])
+│ +  const [viewRequest, setViewRequest] = useState<ViewRequest>({ name: 'default', n: 0 })
+│ +  const [colorKey, setColorKey] = useState<string | null>(null)
+│ +  const [annotationsVisible, setAnnotationsVisible] = useState(false)
+│ +  const [selectedAnnotation, setSelectedAnnotation] = useState<string | null>(null)
+│ +
+│ +  const requestView = useCallback(
+│ +    (name: CameraPresetName) => setViewRequest((v) => ({ name, n: v.n + 1 })),
+│ +    [],
+│ +  )
+│ +  const handleReset = useCallback(() => requestView('default'), [requestView])
+│ +  const toggleAnnotations = useCallback(() => {
+│ +    setAnnotationsVisible((v) => !v)
+│ +    setSelectedAnnotation(null)
+│ +  }, [])
+│ +  const closeAnnotation = useCallback(() => setSelectedAnnotation(null), [])
+│
+│    return (
+│      <div className="app">
+│ -      <SceneViewer resetSignal={resetSignal} />
+│ -      <ControlPanel onResetCamera={handleReset} />
+│ +      <SceneViewer
+│ +        viewRequest={viewRequest}
+│ +        colorKey={colorKey}
+│ +        annotationsVisible={annotationsVisible}
+│ +        selectedAnnotation={selectedAnnotation}
+│ +        onSelectAnnotation={setSelectedAnnotation}
+│ +      />
+│ +      <ControlPanel
+│ +        onResetCamera={handleReset}
+│ +        onCameraPreset={requestView}
+│ +        colorKey={colorKey}
+│ +        onColorChange={setColorKey}
+│ +        annotationsVisible={annotationsVisible}
+│ +        onToggleAnnotations={toggleAnnotations}
+│ +        selectedAnnotation={selectedAnnotation}
+│ +        onCloseAnnotation={closeAnnotation}
+│ +      />
+│      </div>
+│    )
+│  }
+✍️ Write /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/ControlPanel.tsx  0.2s
+│ src/components/ControlPanel.tsx
+│ @@ -1,5 +1,15 @@
+│ +import { ANNOTATIONS, COLOR_PRESETS } from '../annotations'
+│ +import type { CameraPresetName } from '../annotations'
+│ +
+│  interface Props {
+│    onResetCamera: () => void
+│ +  onCameraPreset: (name: CameraPresetName) => void
+│ +  colorKey: string | null
+│ +  onColorChange: (key: string) => void
+│ +  annotationsVisible: boolean
+│ +  onToggleAnnotations: () => void
+│ +  selectedAnnotation: string | null
+│ +  onCloseAnnotation: () => void
+│  }
+│
+│  const OBJECT_INFO = {
+│ @@ -9,7 +19,24 @@
+│      'A multi-joint robotic manipulator with a rotating turret, shoulder and elbow joints, a wrist and a two-finger gripper. Drag to orbit, scroll to zoom, right-drag to pan.',
+│  }
+│
+│ -export default function ControlPanel({ onResetCamera }: Props) {
+│ +const VIEW_BUTTONS: Array<{ name: Exclude<CameraPresetName, 'default'>; label: string }> = [
+│ +  { name: 'front', label: 'Front' },
+│ +  { name: 'side', label: 'Side' },
+│ +  { name: 'top', label: 'Top' },
+│ +]
+│ +
+│ +export default function ControlPanel({
+│ +  onResetCamera,
+│ +  onCameraPreset,
+│ +  colorKey,
+│ +  onColorChange,
+│ +  annotationsVisible,
+│ +  onToggleAnnotations,
+│ +  selectedAnnotation,
+│ +  onCloseAnnotation,
+│ +}: Props) {
+│ +  const selected = ANNOTATIONS.find((a) => a.id === selectedAnnotation) ?? null
+│ +
+│    return (
+│      <aside className="side-panel">
+│        <section className="info-panel" data-testid="info-panel">
+│ @@ -17,14 +44,72 @@
+│          <p className="category">{OBJECT_INFO.category}</p>
+│          <p className="description">{OBJECT_INFO.description}</p>
+│        </section>
+│ -      <button
+│ -        type="button"
+│ -        className="reset-btn"
+│ -        data-testid="reset-camera-btn"
+│ -        onClick={onResetCamera}
+│ -      >
+│ -        Reset Camera
+│ -      </button>
+│ +
+│ +      <section className="control-section" data-testid="color-switcher">
+│ +        <h2>Coating Finish</h2>
+│ +        <div className="btn-row">
+│ +          {COLOR_PRESETS.map((p) => (
+│ +            <button
+│ +              key={p.key}
+│ +              type="button"
+│ +              className={`chip-btn${colorKey === p.key ? ' active' : ''}`}
+│ +              data-testid={`color-preset-${p.key}`}
+│ +              aria-pressed={colorKey === p.key}
+│ +              onClick={() => onColorChange(p.key)}
+│ +            >
+│ +              <span className="swatch" style={{ background: p.hex }} />
+│ +              {p.label}
+│ +            </button>
+│ +          ))}
+│ +        </div>
+│ +      </section>
+│ +
+│ +      <section className="control-section">
+│ +        <h2>Camera Views</h2>
+│ +        <div className="btn-row">
+│ +          {VIEW_BUTTONS.map((v) => (
+│ +            <button
+│ … omitted 44 diff line(s) across 1 additional file(s)/section(s)
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/debugStore.ts  0.2s
+│ src/debugStore.ts
+│ @@ -53,7 +53,12 @@
+│        })
+│        return found
+│      },
+│ -    getActiveAnnotations: () => [],
+│ +    getActiveAnnotations: () =>
+│ +      ANNOTATIONS.map((a) => ({
+│ +        id: a.id,
+│ +        targetNode: a.targetNode,
+│ +        visible: debugStore.annotationsVisible && findNode(a.targetNode) !== null,
+│ +      })),
+│      isModelLoaded: () => debugStore.modelRoot !== null && debugStore.error === null,
+│      getLastError: () => debugStore.error,
+│    }
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/debugStore.ts  0.1s
+│ src/debugStore.ts
+│ @@ -12,11 +12,13 @@
+│    controls: ControlsLike | null
+│    modelRoot: Object3D | null
+│    error: string | null
+│ +  annotationsVisible: boolean
+│  } = {
+│    camera: null,
+│    controls: null,
+│    modelRoot: null,
+│    error: null,
+│ +  annotationsVisible: false,
+│  }
+│
+│  function findNode(name: string): Object3D | null {
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/debugStore.ts
+│ src/debugStore.ts
+│ @@ -1,6 +1,7 @@
+│  import type { Camera, Object3D } from 'three'
+│  import { Mesh } from 'three'
+│  import type { SceneDebugHandle } from './types/debug'
+│ +import { ANNOTATIONS } from './annotations'
+│
+│  interface ControlsLike {
+│    target: { x: number; y: number; z: number }
+
+────────────────────────────────────────
+I'm weighing whether the ViewRequest type should come from App, but that would be
+ circular since App imports SceneViewer. I'll keep SceneViewer's request type inline instead, and the
+ exported interface in App should still be fine for the react-refresh lint rule.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -14,13 +14,23 @@
+│
+│  interface ModelProps {
+│    onReady: () => void
+│ +  colorKey: string | null
+│ +  annotationsVisible: boolean
+│ +  selectedAnnotation: string | null
+│ +  onSelectAnnotation: (id: string | null) => void
+│  }
+│
+│ -function Model({ onReady }: ModelProps) {
+│ +function Model({
+│ +  onReady,
+│ +  colorKey,
+│ +  annotationsVisible,
+│ +  selectedAnnotation,
+│ +  onSelectAnnotation,
+│ +}: ModelProps) {
+│    const { scene } = useGLTF(MODEL_URL)
+│
+│    // Clone scene + materials per mesh so color edits never leak between meshes.
+│ -  const { root, offset, floorY } = useMemo(() => {
+│ +  const { root, offset, floorY, anchors } = useMemo(() => {
+│      const clone = scene.clone(true)
+│      clone.traverse((o) => {
+│        if (o instanceof Mesh) {
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -43,12 +43,35 @@
+│      })
+│      const box = new Box3().setFromObject(clone)
+│      const center = box.getCenter(new Vector3())
+│ +    // World center of each annotated node, in the model group's local space.
+│ +    clone.updateMatrixWorld(true)
+│ +    const anchors = ANNOTATIONS.map((a) => {
+│ +      const node = clone.getObjectByName(a.targetNode)
+│ +      const c = node ? new Box3().setFromObject(node).getCenter(new Vector3()) : null
+│ +      return { def: a, position: c ? ([c.x, c.y, c.z] as [number, number, number]) : null }
+│ +    })
+│      return {
+│        root: clone,
+│        offset: [-center.x, -center.y, -center.z] as [number, number, number],
+│        floorY: box.min.y - center.y,
+│ +      anchors,
+│      }
+│    }, [scene])
+│ +
+│ +  // Apply the selected coating finish to the coated nodes only.
+│ +  useLayoutEffect(() => {
+│ +    const preset = COLOR_PRESETS.find((p) => p.key === colorKey)
+│ +    if (!preset) return
+│ +    for (const name of COATED_NODES) {
+│ +      root.getObjectByName(name)?.traverse((o) => {
+│ +        if (!(o instanceof Mesh)) return
+│ +        const mats = Array.isArray(o.material) ? o.material : [o.material]
+│ +        for (const m of mats as Material[]) {
+│ +          if ('color' in m) (m as MeshStandardMaterial).color.set(preset.hex)
+│ +        }
+│ +      })
+│ +    }
+│ +  }, [root, colorKey])
+│
+│    useLayoutEffect(() => {
+│      debugStore.modelRoot = root
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -86,6 +86,23 @@
+│      <>
+│        <group position={offset}>
+│          <primitive object={root} />
+│ +        {annotationsVisible &&
+│ +          anchors.map(({ def, position }) =>
+│ +            position ? (
+│ +              <Html key={def.id} position={position} center zIndexRange={[20, 0]}>
+│ +                <button
+│ +                  type="button"
+│ +                  className={`hotspot${selectedAnnotation === def.id ? ' active' : ''}`}
+│ +                  data-testid={`hotspot-${def.id}`}
+│ +                  aria-label={def.label}
+│ +                  onClick={() => onSelectAnnotation(selectedAnnotation === def.id ? null : def.id)}
+│ +                >
+│ +                  <span className="hotspot-dot" />
+│ +                  <span className="hotspot-label">{def.label}</span>
+│ +                </button>
+│ +              </Html>
+│ +            ) : null,
+│ +          )}
+│        </group>
+│        <ContactShadows position={[0, floorY - 0.001, 0]} opacity={0.4} scale={3} blur={2.5} far={1} />
+│      </>
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -110,10 +110,10 @@
+│  }
+│
+│  // Disable damping while snapping so residual damping velocity is discarded.
+│ -function snapCamera(camera: Camera, controls: OrbitControlsImpl) {
+│ +function snapCamera(camera: Camera, controls: OrbitControlsImpl, preset: CameraPresetName) {
+│    const damping = controls.enableDamping
+│    controls.enableDamping = false
+│ -  camera.position.set(...DEFAULT_CAMERA)
+│ +  camera.position.set(...CAMERA_PRESETS[preset])
+│    controls.target.set(...DEFAULT_TARGET)
+│    controls.update()
+│    controls.enableDamping = damping
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -119,7 +119,7 @@
+│    controls.enableDamping = damping
+│  }
+│
+│ -function CameraRig({ resetSignal }: { resetSignal: number }) {
+│ +function CameraRig({ viewRequest }: { viewRequest: ViewRequest }) {
+│    const camera = useThree((s) => s.camera)
+│    const controls = useThree((s) => s.controls) as OrbitControlsImpl | null
+│
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -134,17 +134,32 @@
+│
+│    useLayoutEffect(() => {
+│      if (!controls) return
+│ -    snapCamera(camera, controls)
+│ -  }, [camera, controls, resetSignal])
+│ +    snapCamera(camera, controls, viewRequest.name)
+│ +  }, [camera, controls, viewRequest])
+│
+│    return null
+│  }
+│
+│ +interface ViewRequest {
+│ +  name: CameraPresetName
+│ +  n: number
+│ +}
+│ +
+│  interface Props {
+│ -  resetSignal: number
+│ -}
+│ -
+│ -export default function SceneViewer({ resetSignal }: Props) {
+│ +  viewRequest: ViewRequest
+│ +  colorKey: string | null
+│ +  annotationsVisible: boolean
+│ +  selectedAnnotation: string | null
+│ +  onSelectAnnotation: (id: string | null) => void
+│ +}
+│ +
+│ +export default function SceneViewer({
+│ +  viewRequest,
+│ +  colorKey,
+│ +  annotationsVisible,
+│ +  selectedAnnotation,
+│ +  onSelectAnnotation,
+│ +}: Props) {
+│    const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading')
+│    const [attempt, setAttempt] = useState(0)
+│
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -169,6 +169,10 @@
+│        delete window.__SCENE_DEBUG__
+│      }
+│    }, [])
+│ +
+│ +  useLayoutEffect(() => {
+│ +    debugStore.annotationsVisible = annotationsVisible
+│ +  }, [annotationsVisible])
+│
+│    const handleReady = useCallback(() => setStatus('ready'), [])
+│    const handleError = useCallback((message: string) => {
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -214,7 +214,13 @@
+│            />
+│            <directionalLight position={[-2, 1.5, -1.5]} intensity={0.7} color="#dbe7ff" />
+│            <Suspense fallback={null}>
+│ -            <Model onReady={handleReady} />
+│ +            <Model
+│ +              onReady={handleReady}
+│ +              colorKey={colorKey}
+│ +              annotationsVisible={annotationsVisible}
+│ +              selectedAnnotation={selectedAnnotation}
+│ +              onSelectAnnotation={onSelectAnnotation}
+│ +            />
+│            </Suspense>
+│            <OrbitControls
+│              makeDefault
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -231,7 +231,7 @@
+│              maxDistance={4}
+│              maxPolarAngle={Math.PI * 0.95}
+│            />
+│ -          <CameraRig resetSignal={resetSignal} />
+│ +          <CameraRig viewRequest={viewRequest} />
+│          </Canvas>
+│        </ErrorBoundary>
+│        {status === 'loading' && (
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -1,8 +1,10 @@
+│  import { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+│  import { Canvas, useThree } from '@react-three/fiber'
+│ -import { ContactShadows, OrbitControls, useGLTF } from '@react-three/drei'
+│ +import { ContactShadows, Html, OrbitControls, useGLTF } from '@react-three/drei'
+│  import { Box3, Mesh, Vector3 } from 'three'
+│ -import type { Camera, Material } from 'three'
+│ +import type { Camera, Material, MeshStandardMaterial } from 'three'
+│ +import { ANNOTATIONS, CAMERA_PRESETS, COATED_NODES, COLOR_PRESETS } from '../annotations'
+│ +import type { CameraPresetName } from '../annotations'
+│  import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
+│  import ErrorBoundary from './ErrorBoundary'
+│  import { createDebugHandle, debugStore } from '../debugStore'
+🔧 Patch /Users/socslab/Documents/metric/web3d-benchmark/runs/claude-sonnet-5.5/S3_robot_arm/rep_01/workspace/src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -10,7 +10,7 @@
+│  import { createDebugHandle, debugStore } from '../debugStore'
+│
+│  const MODEL_URL = '/assets/robot_arm_ref.glb'
+│ -const DEFAULT_CAMERA: [number, number, number] = [0.6, 0.4, 0.8]
+│ +const DEFAULT_CAMERA = CAMERA_PRESETS.default
+│  const DEFAULT_TARGET: [number, number, number] = [0, 0, 0]
+│  const BACKGROUND = '#F3F4F6'
+│
+
+────────────────────────────────────────
+I'm checking whether remounting the Canvas on retry resets the camera, which I think is existing behavior.
+ The Html overlay inside Canvas should still pick up the ErrorBoundary context. If
+ the model remounts, the colour effect simply runs again, which is fine. Next I'm app
+ending the CSS.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ cat <<'EOF' .control-section { display: flex + 67 commands  1.8s
+
+────────────────────────────────────────
+I want to check how this actually behaves at runtime, so I'll start the preview and run a qu
+ick browser test rather than relying on reading the code alone.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ (npx vite preview --port 4173 >/dev/null &) + 2 commands [This foreground command appears to start a lo...]
+💻 $ npx vite preview --port 4173
+🌐 Browser Testing the new features in the browser  12.7s
+
+────────────────────────────────────────
+The first print already showed the turret as e85d04, so the default is orange and that check
+ holds up. Everything's working, so I'll shut down the server now.
+
+∴ Thought for 0s
+────────────────────────────────────────
+🔧 Routed deferred tool 'process_manage' through 'tool_call'
+
+⚙️ Proc kill proc_3996f96  0.2s
+
+────────────────────────────────────────
+☤ Hermes
+I added the color switcher, the 3D hotspot annotations and the Front, Side and Top camera presets. npm run lint and npm run build both pass with no errors. I also ran the built app in a browser and checked the behavior through window.__SCENE_DEBUG__.
+
+- Color switcher: Each preset recolors only robot_turret, robot_arm_lower and robot_arm_upper. After clicking Olive Green (color-preset-sage), getNodeMaterialColor returned #4f772d for those three. The base, shoulder, elbow, wrist and both grippers kept their original colors. I didn't click the charcoal button. The orange button changed nothing because the model already starts at #e85d04, so that click shows no visible change.
+- Annotations: The toggle shows and hides the three hotspots, which sit at the world center of their nodes. Clicking the elbow hotspot opened the detail card with the elbow description. getActiveAnnotations() returns all three { id, targetNode, visible } entries. visible is true after showing and false after hiding. I only clicked the elbow hotspot and didn't open the base or wrist cards.
+- Camera presets: Front is [0, 0.25, 1.15], Side is [1.15, 0.25, 0], and Top is [0, 1.2, 0.01]. All three look at the origin. Reset Camera still returns to the original default view. I didn't check how each view looks, only the positions the debug handle reported.
+
+I added src/annotations.ts to hold the presets, hotspot definitions and camera positions. The rest is edits to App.tsx, ControlPanel.tsx, SceneViewer.tsx, debugStore.ts and App.css. The existing data-testid values and debug methods are unchanged.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-9036a6ae9f436222961519eb38d50cf9d80113c72a99011d4cf4d23af288dde5
+
+Session:        local-9036a6ae9f436222961519eb38d50cf9d80113c72a99011d4cf4d23af288dde5
+Duration:       2m 2s
+Messages:       52 (1 user, 50 tool calls)

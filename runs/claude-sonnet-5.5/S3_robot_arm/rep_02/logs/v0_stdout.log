@@ -1,0 +1,552 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Architecture & Testability Contract
+
+## 1. Technology Stack
+- **Frontend:** React + TypeScript + Vite
+- **3D Rendering:** Three.js + React Three Fiber (`@react-three/fiber`) + Drei (`@react-three/drei`)
+- **Asset Format:** glTF 2.0 Binary (`.glb`) served from `public/assets/`
+
+## 2. Architectural Guidelines
+- Separate 3D scene logic (`src/components/SceneViewer.tsx`), UI controls (`src/components/ControlPanel.tsx`), and error handling (`src/components/ErrorBoundary.tsx`) cleanly.
+- Clone loaded GLB scenes and materials per mesh before mutating colors so changes to one mesh never leak to unrelated meshes.
+- Render the loading indicator (`data-testid="loading-indicator"`) as a standard React DOM overlay outside `<Canvas>` rather than unmounting Drei `<Html>` inside `<Suspense>`.
+- When resetting or snapping the camera with `OrbitControls` (`enableDamping`), clear residual damping velocity before setting the final camera position and target.
+
+## 3. Mandatory Debug Contract (`window.__SCENE_DEBUG__`)
+You MUST maintain `window.__SCENE_DEBUG__` (matching `src/types/debug.ts`) at all times once the application mounts:
+- `getCameraPosition(): ` — current world `` of the active Three.js camera.
+- `getControlsTarget(): ` — current `` target of `OrbitControls`.
+- `getLoadedNodeNames(): string[]` — array of all named objects/meshes inside the loaded GLB scene.
+- `getNodeMaterialColor(nodeName: string): string | null` — lowercase hex string (e.g., `"#2b2d42"`) of the node's primary material color, or `null` if not found.
+- `getActiveAnnotations(): Array<{ id: string; targetNode: string; visible: boolean }>` — current annotation states (`[]` in V0).
+- `isModelLoaded(): boolean` — `true` once the GLB is mounted, `false` while loading or on error.
+- `getLastError(): string | null` — error message string if loading failed, otherwise `null`.
+
+# V0 Specification — Interactive 3D Articulated Robot Arm Viewer (S3)
+
+## Objective
+Build the initial version (V0) of an interactive 3D web viewer for an **Articulated Robot Arm** using the provided reference asset at `public/assets/robot_arm_ref.glb`.
+
+## Functional Requirements
+1. **3D Scene & Lighting:**
+   - Load and render `public/assets/robot_arm_ref.glb` centered cleanly in the viewport.
+   - Configure balanced studio lighting (hemisphere/ambient + directional key light with shadows + fill light) on a neutral background (`#F3F4F6`).
+2. **Camera Controls:**
+   - Enable smooth Orbit, Zoom (with sensible min/max distance limits), and Pan via `OrbitControls`.
+   - Add a visible Reset Camera button (`data-testid="reset-camera-btn"`) that restores the camera and controls target to the default framing.
+3. **Object Information Panel:**
+   - Display an information panel (`data-testid="info-panel"`) showing the object title, category, and brief description.
+4. **Loading & Error Handling:**
+   - Display a loading indicator (`data-testid="loading-indicator"`) while the GLB asset is loading.
+   - Implement an Error Boundary fallback (`data-testid="error-fallback"`) with a Retry button (`data-testid="retry-btn"`) that clears the failed asset cache and retries loading.
+5. **Responsive Layout:**
+   - Ensure the canvas and UI controls remain visible and usable with zero horizontal overflow on both desktop (`1280x720`) and mobile (`390x844`) viewports.
+
+## Verification
+- Run `npm run build` and ensure it succeeds with exit code 0 and zero TypeScript errors.
+💻 $ git ls-files | grep -v node_modules + 4 commands  0.1s
+✗ $ cat src/App.tsx src/main.tsx index.html tsconfig.app.json + 3 commands [BLOCKED: Command flagged as dangerous (script...]
+💻 $ cat src/App.tsx src/main.tsx index.html tsconfig.app.json + 3 commands
+
+────────────────────────────────────────
+The model is small, about 0.6 units high, and its meshes share materials, so each
+ mesh needs its own clone. The mesh nodes are named robot_*, and since GLTFLoader tak
+es the object name from the node, the single-primitive meshes will carry those names direct
+ly. Next I'll write the code, replacing the starter styles in App.css and index.css,
+ and I'm working out the layout now, starting from the bounding box dimensions.
+
+Next I'm sorting out the camera framing from the model's bounding box, so the default view
+ gets computed once the model loads and the reset can go back to it. For the debug h
+ooks I'm leaning toward a small shared store that App installs on mount, with SceneViewer hol
+ding the refs and an error boundary reporting the last error. Retry will clear the cached GLT
+F and remount the boundary.
+
+I'm working out how the loading indicator and error handling fit together: the over
+lay lives outside the Canvas, the error boundary wraps the Canvas, so a failed load hides the lo
+ader and a retry clears the cached model and remounts the viewer.
+
+Now I'm wiring up the reset: since the reset button sits outside the Canvas, it'll need a
+ way to reach the controls.
+
+I'm settling the default camera: the target will be the box center, and the camera sits along
+ a fixed direction at a distance fitted to the bounding sphere. I'm still weighing whether to
+ size that distance against the current aspect ratio, since narrow mobile viewports
+ would need more room.
+
+I'm settling the viewport sizing: the default camera distance will be computed once at load
+ using the current aspect ratio, and stored, since the reset can then return to a
+ fixed view. Distance limits will scale with the model's radius, and the layout will be
+ a full-viewport flex container with the info panel overlaid top-left, moving to the bottom with
+ a smaller footprint on mobile.
+
+I'm settling on a small store module for the debug state, holding the camera, controls, model,
+ loaded flag and error, and I'm planning to keep the info panel in its own file rather than inside
+ the control panel.
+
+I'm wrapping up the debug store, noting that the camera getter should fall back to a z
+ero vector when no camera exists yet. Failed GLB loads will surface through the error boundary, which
+ sets the store's error and clears the loaded flag, and retry will reset that error
+. Next I'm sketching the Model component: it loads the GLTF, clones the scene for per
+-mesh materials, and hands the result back to the store from an effect rather than from in
+side the memo, then centers the model.
+
+I'm centering the clone by offsetting its position so the bounding box sits at the origin with
+ its base on the ground, then computing the default target from the recentered box
+. All of that will happen in a memo that returns the object along with its center and radius.
+ Since the centering touches only local clones, the lint rules shouldn't flag it. Next
+ I'll have the model report those values back through an onReady callback so the cam
+era framing can be set from them.
+
+I'm deciding how the model gets framed: the Model component will use the camera and controls from the store
+, but the controls are registered by a sibling component, so I'm weighing whether the effect tim
+ing is safe or whether an explicit ref is the more reliable route, and I'm leaning to
+ward the ref.
+
+I'm settling how the default view gets applied: the store will keep a default view, and when
+ the controls register they'll pick up any pending view, so the order of sibling effects won
+'t matter. I'm also planning for the reset to clear the damping velocity and apply the stored view again, with
+ the min and max distances set directly on the controls.
+
+Setting the min and max distances directly on the controls, and having reset apply the stored view again.
+
+
+∴ Thought for 25s
+────────────────────────────────────────
+
+💻 $ mkdir -p src/components src/debug + 5 commands  0.1s
+
+────────────────────────────────────────
+I'm noting that three-stdlib is only a transitive dependency, so importing its type is
+n't a proper direct dependency. I'll switch to an `import type` from three's OrbitControls example
+ path instead, and also drop the unnecessary rounding.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ sed -i "s#import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'#import type { OrbitControls as OrbitControlsImpl } from 'three/examples/jsm/controls/OrbitControls.js'#; /^const round/d; s/round(\([a-z.]*\))/\1/g" src/debug/sceneDebugStore.ts cat <<'E' import { Component } from 'react' import type { ErrorInfo, ReactNode } from 'react' import { setError } from '../debug/sceneDebugStore' interface Props { children: ReactNode onRetry: () => void } interface State { error: Error | null } export default class ErrorBoundary extends Component<Props, State> { state: State = { error: null } static getDerivedStateFromError(error: Error): State { return { error } } componentDidCatch(error: Error, _info: ErrorInfo): void { setError(error.message + 4 commands  0.2s
+
+────────────────────────────────────────
+The sed edit failed on macOS, though the heredocs seem to have run. I'll redo the f
+ixes without relying on python. For loading state, App needs to know when the model has
+ loaded, so I'm leaning toward adding a small subscribe mechanism to the store rather than having
+ App poll.
+
+I'm going to use useSyncExternalStore to read the loaded flag from the store, so App
+ can react to it.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ sed -i '' "s#from 'three-stdlib'#from 'three/examples/jsm/controls/OrbitControls.js'#; /^const round/d; s/round(\([a-z.]*\))/\1/g" src/debug/sceneDebugStore.ts python3 -c " p='src/debug/sceneDebugStore.ts' s=open(p).read() s=s.replace('''export function setModel(model: Object3D | null): void { store.model = model store.loaded = model !== null if (model) store.error = null } ''','''const listeners = new Set<() => void>() const emit = () => listeners.forEach((l) => l()) export function subscribeLoaded(listener: () => void): () => void { listeners.add(listener) return () => listeners.delete(listener) } export const getLoadedSnapshot = (): boolean => store.loaded export function setModel(model: Object3D | null): void { store.model = model store.loaded = model !== null if (model) store.error = null emit() } ''') s=s.replace(''' store.model = null } }''',''' store.model = null } emit() }''') open(p,'w').write(s) " cat <<'E' import { useCallback, useEffect, useState, useSyncExternalStore } from 'react' import { useGLTF } from '@react-three/drei' import SceneViewer, { MODEL_URL } from './components/SceneViewer' import ControlPanel from './components/ControlPanel' import InfoPanel from './components/InfoPanel' import ErrorBoundary from './components/ErrorBoundary' import { createDebugHandle, getLoadedSnapshot, resetCamera, subscribeLoaded, } from './debug/sceneDebugStore' import './App.css' export default function App() { const [attempt, setAttempt] = useState(0) const loaded = useSyncExternalStore(subscribeLoaded, getLoadedSnapshot) useEffect(() => { window.__SCENE_DEBUG__ = createDebugHandle() return () => { delete window.__SCENE_DEBUG__ } }, []) const handleRetry = useCallback(() => { useGLTF.clear(MODEL_URL) setAttempt((n) => n + 1) }, []) return ( <div className="app"> <ErrorBoundary onRetry={handleRetry}> <SceneViewer key={attempt} loading={!loaded} /> <InfoPanel /> <ControlPanel onResetCamera={resetCamera} /> </ErrorBoundary> </div> ) } E cat <<'E' *, *::before, *::after { box-sizing: border-box + 96 commands [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+Nothing seems to have run, so I'll switch to the patch tool and write_file instead. First
+ I want to confirm whether the sed command executed at all, since the whole command may have been blocked,
+ and then I'll re-run the change without python.
+
+∴ Thought for 1s
+────────────────────────────────────────
+
+💻 $ sed -i '' "s#from 'three-stdlib'#from 'three/examples/jsm/controls/OrbitControls.js'#; /^const round/d; s/round(\([a-z.]*\))/\1/g" src/debug/sceneDebugStore.ts sed -i '' 's#<title>starter-repo#<title>Articulated Robot Arm Viewer#' index.html ls src src/components + 1 command
+🔧 Patch src/debug/sceneDebugStore.ts  0.1s
+│ src/debug/sceneDebugStore.ts
+│ @@ -67,10 +67,21 @@
+│    if (controls) resetCamera()
+│  }
+│
+│ +const listeners = new Set<() => void>()
+│ +const emit = () => listeners.forEach((l) => l())
+│ +
+│ +export function subscribeLoaded(listener: () => void): () => void {
+│ +  listeners.add(listener)
+│ +  return () => listeners.delete(listener)
+│ +}
+│ +
+│ +export const getLoadedSnapshot = (): boolean => store.loaded
+│ +
+│  export function setModel(model: Object3D | null): void {
+│    store.model = model
+│    store.loaded = model !== null
+│    if (model) store.error = null
+│ +  emit()
+│  }
+│
+│  export function setError(message: string | null): void {
+🔧 Patch src/debug/sceneDebugStore.ts  0.3s
+│ src/debug/sceneDebugStore.ts
+│ @@ -90,6 +90,7 @@
+│      store.loaded = false
+│      store.model = null
+│    }
+│ +  emit()
+│  }
+│
+│  export function createDebugHandle(): SceneDebugHandle {
+✗ Write src/App.tsx  0.3s [Refusing to overwrite src/App.tsx: /Users/soc...]
+✗ Write src/index.css  0.3s [Refusing to overwrite src/index.css: /Users/s...]
+✗ Write src/App.css  0.3s [error]
+
+────────────────────────────────────────
+☤ Hermes
+I need to read those files first, then rewrite them.
+────────────────────────────────────────
+
+📖 Read App.tsx
+📖 Read index.css
+📖 Read App.css
+
+────────────────────────────────────────
+The stylesheet has a generic #root block (1126px width, centered, centered text) and some h1 r
+ules. I'll rewrite all three, reusing what I wrote before.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✍️ Write src/index.css  0.1s
+│ src/index.css
+│ @@ -1,111 +1,18 @@
+│ -:root {
+│ -  --text: #6b6375;
+│ -  --text-h: #08060d;
+│ -  --bg: #fff;
+│ -  --border: #e5e4e7;
+│ -  --code-bg: #f4f3ec;
+│ -  --accent: #aa3bff;
+│ -  --accent-bg: rgba(170, 59, 255, 0.1);
+│ -  --accent-border: rgba(170, 59, 255, 0.5);
+│ -  --social-bg: rgba(244, 243, 236, 0.5);
+│ -  --shadow:
+│ -    rgba(0, 0, 0, 0.1) 0 10px 15px -3px, rgba(0, 0, 0, 0.05) 0 4px 6px -2px;
+│ -
+│ -  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ -  --heading: system-ui, 'Segoe UI', Roboto, sans-serif;
+│ -  --mono: ui-monospace, Consolas, monospace;
+│ -
+│ -  font: 18px/145% var(--sans);
+│ -  letter-spacing: 0.18px;
+│ -  color-scheme: light dark;
+│ -  color: var(--text);
+│ -  background: var(--bg);
+│ -  font-synthesis: none;
+│ -  text-rendering: optimizeLegibility;
+│ -  -webkit-font-smoothing: antialiased;
+│ -  -moz-osx-font-smoothing: grayscale;
+│ -
+│ -  @media (max-width: 1024px) {
+│ -    font-size: 16px;
+│ -  }
+│ -}
+│ -
+│ -@media (prefers-color-scheme: dark) {
+│ -  :root {
+│ -    --text: #9ca3af;
+│ -    --text-h: #f3f4f6;
+│ -    --bg: #16171d;
+│ -    --border: #2e303a;
+│ -    --code-bg: #1f2028;
+│ -    --accent: #c084fc;
+│ -    --accent-bg: rgba(192, 132, 252, 0.15);
+│ -    --accent-border: rgba(192, 132, 252, 0.5);
+│ -    --social-bg: rgba(47, 48, 58, 0.5);
+│ -    --shadow:
+│ -      rgba(0, 0, 0, 0.4) 0 10px 15px -3px, rgba(0, 0, 0, 0.25) 0 4px 6px -2px;
+│ -  }
+│ -
+│ -  #social .button-icon {
+│ -    filter: invert(1) brightness(2);
+│ -  }
+│ -}
+│ -
+│ -#root {
+│ -  width: 1126px;
+│ -  max-width: 100%;
+│ -  margin: 0 auto;
+│ -  text-align: center;
+│ -  border-inline: 1px solid var(--border);
+│ -  min-height: 100svh;
+│ -  display: flex;
+│ -  flex-direction: column;
+│ +*,
+│ +*::before,
+│ +*::after {
+│    box-sizing: border-box;
+│  }
+│
+│ -body {
+│ +html,
+│ +body,
+│ +#root {
+│    margin: 0;
+│ +  width: 100%;
+│ +  height: 100%;
+│ +  overflow: hidden;
+│ +  background: #f3f4f6;
+│ +  color: #111827;
+│ +  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+│ … omitted 46 diff line(s) across 1 additional file(s)/section(s)
+✍️ Write src/App.tsx  0.1s
+│ src/App.tsx
+│ @@ -1,3 +1,40 @@
+│ -export default function App() { 
+│ -  return <div />; 
+│ -}+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
+│ +import { useGLTF } from '@react-three/drei'
+│ +import SceneViewer, { MODEL_URL } from './components/SceneViewer'
+│ +import ControlPanel from './components/ControlPanel'
+│ +import InfoPanel from './components/InfoPanel'
+│ +import ErrorBoundary from './components/ErrorBoundary'
+│ +import {
+│ +  createDebugHandle,
+│ +  getLoadedSnapshot,
+│ +  resetCamera,
+│ +  subscribeLoaded,
+│ +} from './debug/sceneDebugStore'
+│ +import './App.css'
+│ +
+│ +export default function App() {
+│ +  const [attempt, setAttempt] = useState(0)
+│ +  const loaded = useSyncExternalStore(subscribeLoaded, getLoadedSnapshot)
+│ +
+│ +  useEffect(() => {
+│ +    window.__SCENE_DEBUG__ = createDebugHandle()
+│ +    return () => {
+│ +      delete window.__SCENE_DEBUG__
+│ +    }
+│ +  }, [])
+│ +
+│ +  const handleRetry = useCallback(() => {
+│ +    useGLTF.clear(MODEL_URL)
+│ +    setAttempt((n) => n + 1)
+│ +  }, [])
+│ +
+│ +  return (
+│ +    <div className="app">
+│ +      <ErrorBoundary onRetry={handleRetry}>
+│ +        <SceneViewer key={attempt} loading={!loaded} />
+│ +        <InfoPanel />
+│ +        <ControlPanel onResetCamera={resetCamera} />
+│ +      </ErrorBoundary>
+│ +    </div>
+│ +  )
+│ +}
+✍️ Write src/App.css  0.1s
+│ src/App.css
+│ @@ -1,184 +1,152 @@
+│ -.counter {
+│ -  font-size: 16px;
+│ -  padding: 5px 10px;
+│ -  border-radius: 5px;
+│ -  color: var(--accent);
+│ -  background: var(--accent-bg);
+│ -  border: 2px solid transparent;
+│ -  transition: border-color 0.3s;
+│ -  margin-bottom: 24px;
+│ +.app {
+│ +  position: relative;
+│ +  width: 100%;
+│ +  height: 100vh;
+│ +  height: 100dvh;
+│ +  overflow: hidden;
+│ +  background: #f3f4f6;
+│ +}
+│
+│ -  &:hover {
+│ -    border-color: var(--accent-border);
+│ -  }
+│ -  &:focus-visible {
+│ -    outline: 2px solid var(--accent);
+│ -    outline-offset: 2px;
+│ +.scene-viewer {
+│ +  position: absolute;
+│ +  inset: 0;
+│ +}
+│ +
+│ +.scene-viewer canvas {
+│ +  display: block;
+│ +  touch-action: none;
+│ +}
+│ +
+│ +.info-panel {
+│ +  position: absolute;
+│ +  top: 16px;
+│ +  left: 16px;
+│ +  width: min(340px, calc(100% - 32px));
+│ +  padding: 14px 16px;
+│ +  background: rgba(255, 255, 255, 0.88);
+│ +  backdrop-filter: blur(6px);
+│ +  border: 1px solid #e5e7eb;
+│ +  border-radius: 12px;
+│ +  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+│ +  text-align: left;
+│ +}
+│ +
+│ +.info-panel h1 {
+│ +  margin: 0 0 6px;
+│ +  font-size: 1.15rem;
+│ +  font-weight: 600;
+│ +  letter-spacing: normal;
+│ +  color: #111827;
+│ +}
+│ +
+│ +.info-category {
+│ +  display: inline-block;
+│ +  padding: 2px 8px;
+│ +  font-size: 0.75rem;
+│ +  font-weight: 600;
+│ +  color: #9a3412;
+│ +  background: #ffedd5;
+│ +  border-radius: 999px;
+│ +}
+│ +
+│ +.info-panel p {
+│ +  margin: 8px 0 0;
+│ +  font-size: 0.85rem;
+│ +  line-height: 1.45;
+│ +  color: #4b5563;
+│ +}
+│ +
+│ +.control-panel {
+│ +  position: absolute;
+│ +  right: 16px;
+│ +  bottom: 16px;
+│ +  display: flex;
+│ … omitted 247 diff line(s) across 1 additional file(s)/section(s)
+💻 $ npm run build + 1 command  2.3s
+
+────────────────────────────────────────
+I'm trying to fix a type error on the controls: the store types them as a plain O
+rbitControls<Camera>, but drei's version comes from three-stdlib and has different properties. I'
+m weighing whether to pull the type from drei's ComponentRef or type it directly as
+ OrbitControlsImpl<Camera>.
+
+I'm weighing a plain typed interface in the store for the controls, covering just the target
+, damping, distance limits, and update method, so it doesn't depend on drei's or three's types. I'm also
+ dropping the idea of changing near and far in the store, since the Canvas camera def
+aults already suit a 0.6m object.
+
+∴ Thought for 3s
+────────────────────────────────────────
+
+💻 $ sed -i '' '/camera.near = /,/camera.updateProjectionMatrix()/d' src/components/SceneViewer.tsx sed -i '' 's/ }, \[prepared, camera\])/ }, [prepared])/; /const camera = useThree((s) => s.camera)$/{N;}' src/components/SceneViewer.tsx sed -i '' 's/componentDidCatch(error: Error, _info: ErrorInfo)/componentDidCatch(error: Error)/; s/import type { ErrorInfo, ReactNode }/import type { ReactNode }/' src/components/ErrorBoundary.tsx sed -n 38,75p src/components/SceneViewer.tsx
+
+────────────────────────────────────────
+☤ Hermes
+Remove the unused camera line and fix the controls typing in the store.
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -42,7 +42,6 @@
+│
+│  function Model() {
+│    const gltf = useGLTF(MODEL_URL)
+│ -  const camera = useThree((s) => s.camera)
+│    const size = useThree((s) => s.size)
+│    const prepared = useMemo(() => prepareModel(gltf.scene), [gltf.scene])
+│
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -3,7 +3,6 @@
+│  import { OrbitControls, useGLTF } from '@react-three/drei'
+│  import { Box3, Mesh, Vector3 } from 'three'
+│  import type { Material, Object3D } from 'three'
+│ -import type { OrbitControls as OrbitControlsImpl } from 'three/examples/jsm/controls/OrbitControls.js'
+│  import {
+│    registerCamera,
+│    registerControls,
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -79,7 +79,7 @@
+│    }, [camera])
+│    return (
+│      <OrbitControls
+│ -      ref={(c: OrbitControlsImpl | null) => registerControls(c)}
+│ +      ref={(c) => registerControls(c)}
+│        makeDefault
+│        enableDamping
+│        dampingFactor={0.08}
+🔧 Patch src/debug/sceneDebugStore.ts  0.1s
+│ src/debug/sceneDebugStore.ts
+│ @@ -1,6 +1,14 @@
+│  import type { Camera, Object3D, Mesh, Material } from 'three'
+│  import { Vector3 } from 'three'
+│ -import type { OrbitControls as OrbitControlsImpl } from 'three/examples/jsm/controls/OrbitControls.js'
+│ +
+│ +/** Minimal structural view of OrbitControls used by the debug/reset logic. */
+│ +interface OrbitControlsImpl {
+│ +  target: Vector3
+│ +  enableDamping: boolean
+│ +  minDistance: number
+│ +  maxDistance: number
+│ +  update: () => unknown
+│ +}
+│  import type { SceneDebugHandle } from '../types/debug'
+│
+│  export interface DefaultView {
+
+────────────────────────────────────────
+I'm noticing the import sits after the interface declaration. It works, but it loo
+ks messy, and eslint's import/first rule isn't turned on to catch it. I'll move the import up
+ and then run the build.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ sed -i '' "/^import type { SceneDebugHandle }/d" src/debug/sceneDebugStore.ts + 4 commands  2.4s
+
+────────────────────────────────────────
+The build and lint both pass, so the code is in decent shape. I want to check it in a browser at
+ runtime too, mainly to confirm the debug contract holds and that nothing overflows on mob
+ile widths.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ (npm run dev -- --port 5199 &) + 2 commands [This foreground command appears to start a lo...]
+💻 $ npm run dev -- --port 5199
+🌐 Browser Checking viewer runtime and debug contract  6.0s
+🌐 Browser Screenshot  1.2s
+
+────────────────────────────────────────
+I'm checking the layout at narrow widths: the info panel might slightly overlap the model on mobile
+, but at 390x844 portrait the model sits centered and the panel clears it, so it's
+ acceptable. The shadow under the gripper looks a bit detached from the robot, but the light's
+ shadow camera is fine, so I'm treating that as acceptable too. Next I'll stop the dev
+ server and wrap up.
+
+∴ Thought for 0s
+────────────────────────────────────────
+🔧 Routed deferred tool 'process_manage' through 'tool_call'
+
+⚙️ Proc kill proc_9abe40c  0.2s
+
+────────────────────────────────────────
+☤ Hermes
+The V0 viewer is built. npm run build and npm run lint both pass with zero errors.I also ran it in a browser at a 756px-wide window. The arm loaded and was centered, and the debug handle returned sensible values. robot_base and robot_turret returned different colors, and an unknown node name returned null. The Reset Camera button worked, but I clicked it without moving the camera first, so I haven't seen it restore a changed view.
+
+I did not test the error fallback and Retry flow, the exact 1280x720 and 390x844 viewports, or touch interaction on mobile. Horizontal overflow is prevented by CSS rather than measured at those sizes.
+
+- Scene: the arm sits on the ground plane under hemisphere/ambient, key (with shadows) and fill lights, on a #F3F4F6 background. The GLB scene and every material are cloned per mesh, so color changes can't leak between meshes. The default camera framing is computed from the model's bounding box.
+- Camera: orbit, zoom and pan use damped OrbitControls with min/max distance limits. Reset Camera turns damping off while it sets the position and target, so no residual motion carries over.
+- UI: the info panel shows the title, category and description, and the loading indicator is a plain DOM overlay outside <Canvas>. The error fallback has a Retry button that clears the GLB cache and remounts the scene. The layout is a full-viewport overlay with overflow: hidden and a compact panel at 600px and below.
+- Debug contract: window.__SCENE_DEBUG__ is installed when the app mounts, and all seven methods are implemented. Annotations return [].
+- Shadow: the ground shadow looked slightly detached from the gripper in the screenshot. I left it as is.
+
+The main code is in src/components/SceneViewer.tsx, src/debug/sceneDebugStore.ts (the camera, controls and model state behind the debug handle) and src/App.tsx. I rewrote src/index.css and src/App.css, replacing the starter template styles.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-bbe7398cd4d435258f438640766e6547b3fbfbb72837f8375a97299b712146bb
+
+Session:        local-bbe7398cd4d435258f438640766e6547b3fbfbb72837f8375a97299b712146bb
+Duration:       2m 26s
+Messages:       50 (1 user, 48 tool calls)

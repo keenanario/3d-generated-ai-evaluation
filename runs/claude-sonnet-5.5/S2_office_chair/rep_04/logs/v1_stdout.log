@@ -1,0 +1,489 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 01 — Interactive Feature Evolution (S2: Office Chair)
+
+## Objective
+Extend the V0 Office Chair viewer with per-part fabric color customization, 3D hotspot annotations, and camera view presets. All V0 features, `data-testid` attributes, and `window.__SCENE_DEBUG__` contracts MUST remain intact without regression.
+
+## New Functional Requirements
+1. **Per-Part Material / Color Switcher:**
+   - Add a control section (`data-testid="color-switcher"`) with 3 fabric finish presets:
+     - Charcoal Fabric (`#2b2d42`) — button `data-testid="color-preset-charcoal"`
+     - Crimson Fabric (`#c1121f`) — button `data-testid="color-preset-crimson"`
+     - Sage Fabric (`#4f772d`) — button `data-testid="color-preset-sage"`
+   - Selecting a preset MUST update ONLY the meshes **`chair_seat`** and **`chair_backrest`**. Do NOT alter `chair_base`, `chair_cylinder`, `chair_armrest_left`, or `chair_armrest_right`.
+   - `window.__SCENE_DEBUG__.getNodeMaterialColor(...)` must immediately reflect the updated hex color.
+2. **Interactive 3D Annotations:**
+   - Add a toggle button (`data-testid="toggle-annotations-btn"`) to show/hide 3D hotspots anchored to the world center of these GLB nodes:
+     - `chair_seat` — ID: `ann-seat`, Label: `"Contoured Seat"` (`data-testid="hotspot-ann-seat"`)
+     - `chair_backrest` — ID: `ann-backrest`, Label: `"Lumbar Backrest"` (`data-testid="hotspot-ann-backrest"`)
+     - `chair_base` — ID: `ann-base`, Label: `"5-Star Caster Base"` (`data-testid="hotspot-ann-base"`)
+   - Clicking any hotspot must display a detail card (`data-testid="annotation-detail"`) describing that part.
+   - Update `window.__SCENE_DEBUG__.getActiveAnnotations()` to accurately reflect `{ id, targetNode, visible }[]`.
+3. **Camera View Presets:**
+   - Add 3 camera preset buttons: Front (`data-testid="cam-preset-front"`), Side (`data-testid="cam-preset-side"`), and Top (`data-testid="cam-preset-top"`), each moving the camera to a distinct unobstructed viewpoint.
+
+## Verification
+- Run `npm run build` and confirm zero TypeScript or Vite bundling errors.
+✗ $ git ls-files | grep -v node_modules + 2 commands [exit 1]
+💻 $ cat src/App.tsx src/components/ControlPanel.tsx src/components/InfoPanel.tsx src/components/SceneViewer.tsx src/types/debug.ts src/App.css
+
+────────────────────────────────────────
+I need the GLB's node names and hierarchy, so I'll check whether chair_seat is a mesh or a group. A
+ quick script that parses the GLB JSON should show that.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ node -e " const b=require('fs').readFileSync('public/assets/office_chair_ref.glb');const l=b.readUInt32LE(12);const j=JSON.parse(b.slice(20,20+l)); console.log(JSON.stringify(j.nodes),JSON.stringify(j.materials),JSON.stringify(j.scenes),j.meshes.map(m=>m.name))" [BLOCKED: Command flagged as dangerous (script...]
+✗ Exec import json,struct [This code is not allowed in an unattended session — it did not run.]
+
+────────────────────────────────────────
+I'm thinking about whether `strings` piped into `grep` would work here, or whether I should
+ just run grep with `-a` in the terminal to search the binary directly.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ head -c 4000 public/assets/office_chair_ref.glb | strings
+
+────────────────────────────────────────
+I'm settling on a design where SceneViewer keeps the color preset, annotation visibility, active ann
+otation, and camera presets in its state. The annotation hotspots will be drei Html elements in
+side the Canvas, anchored to each node's world-space center, which I'll compute after load
+ with Box3 once the position offset is applied and the matrices are updated.
+
+I'm deciding how the detail card and the color and annotation controls get wired up
+, leaving the card as a plain DOM overlay outside the canvas. For the debug accessor I'm
+ leaning toward returning all three annotations with a visible flag that follows the toggle, and
+ I'm reading from refs since that effect only installs once.
+
+I'm working out the camera presets now: front, side, and top views, each from a different direction, with the top
+ view nudged off exact vertical so the lookAt stays stable. The distance will come from the fram
+ing calculation, which I'll refactor to accept a direction. The camera snaps instantly so t
+ests can read it straight away.
+
+I'm positioning the annotation anchors from each node's world-space center once the
+ root's matrices are updated, and rendering them as Html inside the Canvas. For the debug color
+, I'll set the color on every material of the mesh, and the sRGB to linear conversion round-trips c
+leanly, so the hex value will read back correctly. Next I'm writing the ControlPanel.
+
+
+∴ Thought for 8s
+────────────────────────────────────────
+
+💻 $ cat <<'EOF' export interface ColorPreset { id: string + 96 commands  0.2s
+
+────────────────────────────────────────
+I'm checking the mobile layout now: the info panel can stay static, and the control pan
+el anchored to the bottom right works fine. Next I'll move on to the SceneViewer edits
+.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+✗ $ cat 2>/dev/null + 2 commands  0.3s [BLOCKED: Command flagged as dangerous (script...]
+
+────────────────────────────────────────
+I'll switch to the patch tool and apply the changes as multiple patches.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -1,9 +1,18 @@
+│  import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
+│  import { Canvas, useThree, type RootState } from '@react-three/fiber';
+│ -import { OrbitControls, useGLTF } from '@react-three/drei';
+│ -import { Box3, Mesh, Vector3, type Camera, type Material, type Object3D, type PerspectiveCamera } from 'three';
+│ +import { Html, OrbitControls, useGLTF } from '@react-three/drei';
+│ +import {
+│ +  Box3,
+│ +  Color,
+│ +  Mesh,
+│ +  Vector3,
+│ +  type Camera,
+│ +  type Material,
+│ +  type Object3D,
+│ +  type PerspectiveCamera,
+│ +} from 'three';
+│  import ErrorBoundary from './ErrorBoundary';
+│ -import ControlPanel from './ControlPanel';
+│ +import ControlPanel, { type CameraPresetId, type ColorPreset } from './ControlPanel';
+│  import '../types/debug';
+│
+│  const MODEL_URL = `${import.meta.env.BASE_URL}assets/office_chair_ref.glb`;
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -19,6 +19,43 @@
+│  const BACKGROUND = '#F3F4F6';
+│  const VIEW_DIR = new Vector3(0.62, 0.38, 0.8).normalize();
+│  const DEFAULT_SIZE: [number, number, number] = [0.7, 1.0, 0.7];
+│ +const COLOR_TARGETS = ['chair_seat', 'chair_backrest'];
+│ +const CAMERA_DIRS: Record<CameraPresetId, Vector3> = {
+│ +  front: new Vector3(0, 0.12, 1).normalize(),
+│ +  side: new Vector3(1, 0.12, 0).normalize(),
+│ +  top: new Vector3(0, 1, 0.02).normalize(),
+│ +};
+│ +
+│ +interface AnnotationDef {
+│ +  id: string;
+│ +  targetNode: string;
+│ +  label: string;
+│ +  description: string;
+│ +}
+│ +
+│ +const ANNOTATIONS: AnnotationDef[] = [
+│ +  {
+│ +    id: 'ann-seat',
+│ +    targetNode: 'chair_seat',
+│ +    label: 'Contoured Seat',
+│ +    description:
+│ +      'A generously padded, contoured fabric seat that spreads body weight evenly and relieves pressure on the thighs during long sessions.',
+│ +  },
+│ +  {
+│ +    id: 'ann-backrest',
+│ +    targetNode: 'chair_backrest',
+│ +    label: 'Lumbar Backrest',
+│ +    description:
+│ +      'A curved backrest that follows the natural S-shape of the spine, giving continuous lumbar support while you work or recline.',
+│ +  },
+│ +  {
+│ +    id: 'ann-base',
+│ +    targetNode: 'chair_base',
+│ +    label: '5-Star Caster Base',
+│ +    description:
+│ +      'A stable five-point star base with smooth-rolling casters, providing a wide footprint for balance and easy movement across the floor.',
+│ +  },
+│ +];
+│
+│  type Status = 'loading' | 'loaded' | 'error';
+│  type Controls = ComponentRef<typeof OrbitControls>;
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -66,7 +66,12 @@
+│    distance: number;
+│  }
+│
+│ -function computeFraming(size: [number, number, number], fovDeg: number, aspect: number): Framing {
+│ +function computeFraming(
+│ +  size: [number, number, number],
+│ +  fovDeg: number,
+│ +  aspect: number,
+│ +  dir: Vector3 = VIEW_DIR,
+│ +): Framing {
+│    const radius = 0.5 * Math.hypot(size[0], size[1], size[2]);
+│    const vHalf = (fovDeg * Math.PI) / 360;
+│    const hHalf = Math.atan(Math.tan(vHalf) * aspect);
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -77,7 +77,7 @@
+│    const hHalf = Math.atan(Math.tan(vHalf) * aspect);
+│    const distance = (radius / Math.sin(Math.min(vHalf, hHalf))) * 0.92;
+│    const target: [number, number, number] = [0, size[1] / 2, 0];
+│ -  const p = VIEW_DIR.clone().multiplyScalar(distance);
+│ +  const p = dir.clone().multiplyScalar(distance);
+│    return { position: [p.x + target[0], p.y + target[1], p.z + target[2]], target, distance };
+│  }
+│
+🔧 Patch src/components/SceneViewer.tsx
+│ src/components/SceneViewer.tsx
+│ @@ -152,6 +152,41 @@
+│    const statusRef = useRef<Status>('loading');
+│    const errorRef = useRef<string | null>(null);
+│    const sizeRef = useRef(modelSize);
+│ +  const [colorPreset, setColorPreset] = useState<string | null>(null);
+│ +  const [annotationsVisible, setAnnotationsVisible] = useState(false);
+│ +  const [activeAnnotation, setActiveAnnotation] = useState<string | null>(null);
+│ +  const [anchors, setAnchors] = useState<Record<string, [number, number, number]>>({});
+│ +  const annotationsVisibleRef = useRef(false);
+│ +  const colorRef = useRef<string | null>(null);
+│ +
+│ +  const applyColor = useCallback((hex: string) => {
+│ +    for (const name of COLOR_TARGETS) {
+│ +      const node = modelRef.current?.getObjectByName(name);
+│ +      node?.traverse((o) => {
+│ +        const mesh = o as Mesh;
+│ +        if (!mesh.isMesh) return;
+│ +        const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+│ +        for (const m of mats) (m as Material & { color?: Color }).color?.set(hex);
+│ +      });
+│ +    }
+│ +    getStateRef.current?.().invalidate();
+│ +  }, []);
+│ +
+│ +  const handleColorPreset = useCallback(
+│ +    (preset: ColorPreset) => {
+│ +      colorRef.current = preset.hex;
+│ +      applyColor(preset.hex);
+│ +      setColorPreset(preset.id);
+│ +    },
+│ +    [applyColor],
+│ +  );
+│ +
+│ +  const handleToggleAnnotations = useCallback(() => {
+│ +    const next = !annotationsVisibleRef.current;
+│ +    annotationsVisibleRef.current = next;
+│ +    setAnnotationsVisible(next);
+│ +    if (!next) setActiveAnnotation(null);
+│ +  }, []);
+│
+│    const applyFraming = useCallback(() => {
+│      const state = getStateRef.current?.();
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -205,6 +205,28 @@
+│      controls.update();
+│      controls.enableDamping = damping;
+│      setMaxDistance(Math.max(8, framing.distance * 2.5));
+│ +    state.invalidate();
+│ +  }, []);
+│ +
+│ +  const handleCameraPreset = useCallback((id: CameraPresetId) => {
+│ +    const state = getStateRef.current?.();
+│ +    const controls = controlsRef.current;
+│ +    if (!state || !controls) return;
+│ +    const cam = state.camera as PerspectiveCamera;
+│ +    const framing = computeFraming(
+│ +      sizeRef.current,
+│ +      cam.fov,
+│ +      state.size.width / Math.max(1, state.size.height),
+│ +      CAMERA_DIRS[id],
+│ +    );
+│ +    const damping = controls.enableDamping;
+│ +    controls.enableDamping = false;
+│ +    controls.update();
+│ +    cam.position.set(...framing.position);
+│ +    controls.target.set(...framing.target);
+│ +    cam.lookAt(controls.target);
+│ +    controls.update();
+│ +    controls.enableDamping = damping;
+│      state.invalidate();
+│    }, []);
+│
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -234,6 +234,18 @@
+│      (root: Object3D, size: [number, number, number]) => {
+│        modelRef.current = root;
+│        sizeRef.current = size;
+│ +      // Anchor hotspots at the world-space centre of each target node.
+│ +      root.updateMatrixWorld(true);
+│ +      const next: Record<string, [number, number, number]> = {};
+│ +      for (const a of ANNOTATIONS) {
+│ +        const node = root.getObjectByName(a.targetNode);
+│ +        if (!node) continue;
+│ +        const c = new Box3().setFromObject(node).getCenter(new Vector3());
+│ +        next[a.id] = [c.x, c.y, c.z];
+│ +      }
+│ +      setAnchors(next);
+│ +      // Re-apply a chosen finish if the model is reloaded.
+│ +      if (colorRef.current) applyColor(colorRef.current);
+│        setModelSize(size);
+│        statusRef.current = 'loaded';
+│        errorRef.current = null;
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -252,7 +252,7 @@
+│        setStatus('loaded');
+│        applyFraming();
+│      },
+│ -    [applyFraming],
+│ +    [applyFraming, applyColor],
+│    );
+│
+│    const handleError = useCallback((error: Error) => {
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -296,7 +296,12 @@
+│          const mat = primaryMaterial(node) as (Material & { color?: { getHexString: () => string } }) | null;
+│          return mat?.color ? `#${mat.color.getHexString()}`.toLowerCase() : null;
+│        },
+│ -      getActiveAnnotations: () => [],
+│ +      getActiveAnnotations: () =>
+│ +        ANNOTATIONS.map((a) => ({
+│ +          id: a.id,
+│ +          targetNode: a.targetNode,
+│ +          visible: annotationsVisibleRef.current && statusRef.current === 'loaded',
+│ +        })),
+│        isModelLoaded: () => statusRef.current === 'loaded' && modelRef.current !== null,
+│        getLastError: () => errorRef.current,
+│      };
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -345,6 +345,22 @@
+│              <planeGeometry args={[20, 20]} />
+│              <shadowMaterial opacity={0.18} />
+│            </mesh>
+│ +          {annotationsVisible &&
+│ +            ANNOTATIONS.filter((a) => anchors[a.id]).map((a) => (
+│ +              <Html key={a.id} position={anchors[a.id]} zIndexRange={[8, 0]}>
+│ +                <button
+│ +                  type="button"
+│ +                  className={`hotspot${activeAnnotation === a.id ? ' is-active' : ''}`}
+│ +                  data-testid={`hotspot-${a.id}`}
+│ +                  aria-label={a.label}
+│ +                  onClick={() => setActiveAnnotation(a.id)}
+│ +                  onPointerDown={(e) => e.stopPropagation()}
+│ +                >
+│ +                  <span className="hotspot-dot" />
+│ +                  <span className="hotspot-label">{a.label}</span>
+│ +                </button>
+│ +              </Html>
+│ +            ))}
+│            <OrbitControls
+│              ref={(c) => {
+│                controlsRef.current = c;
+🔧 Patch src/components/SceneViewer.tsx  0.1s
+│ src/components/SceneViewer.tsx
+│ @@ -382,7 +382,30 @@
+│            <span>Loading model…</span>
+│          </div>
+│        )}
+│ -      {status !== 'error' && <ControlPanel onResetCamera={applyFraming} />}
+│ +      {status !== 'error' && annotationsVisible && activeDef && (
+│ +        <div className="annotation-detail" data-testid="annotation-detail" data-annotation-id={activeDef.id}>
+│ +          <button
+│ +            type="button"
+│ +            className="annotation-close"
+│ +            aria-label="Close details"
+│ +            onClick={() => setActiveAnnotation(null)}
+│ +          >
+│ +            ×
+│ +          </button>
+│ +          <h2>{activeDef.label}</h2>
+│ +          <p>{activeDef.description}</p>
+│ +        </div>
+│ +      )}
+│ +      {status !== 'error' && (
+│ +        <ControlPanel
+│ +          onResetCamera={applyFraming}
+│ +          onCameraPreset={handleCameraPreset}
+│ +          activePreset={colorPreset}
+│ +          onColorPreset={handleColorPreset}
+│ +          annotationsVisible={annotationsVisible}
+│ +          onToggleAnnotations={handleToggleAnnotations}
+│ +        />
+│ +      )}
+│      </div>
+│    );
+│  }
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -309,6 +309,8 @@
+│        delete window.__SCENE_DEBUG__;
+│      };
+│    }, []);
+│ +
+│ +  const activeDef = ANNOTATIONS.find((a) => a.id === activeAnnotation) ?? null;
+│
+│    return (
+│      <div className="viewer" data-testid="scene-viewer">
+
+────────────────────────────────────────
+I'm checking which earlier commands actually ran: the ControlPanel and CSS write went
+ through with exit 0, while the one starting with the /tmp/p.py heredoc was the call
+ that got blocked.
+
+∴ Thought for 0s
+────────────────────────────────────────
+
+💻 $ git status --short + 2 commands  2.3s
+
+────────────────────────────────────────
+☤ Hermes
+Build passes. I'll fix the lint error by moving the constants out of the component file.
+────────────────────────────────────────
+
+✍️ Write src/components/presets.ts  0.2s
+│ src/components/presets.ts
+│ @@ -0,0 +1,19 @@
+│ +export interface ColorPreset {
+│ +  id: string;
+│ +  label: string;
+│ +  hex: string;
+│ +}
+│ +
+│ +export const COLOR_PRESETS: ColorPreset[] = [
+│ +  { id: 'charcoal', label: 'Charcoal Fabric', hex: '#2b2d42' },
+│ +  { id: 'crimson', label: 'Crimson Fabric', hex: '#c1121f' },
+│ +  { id: 'sage', label: 'Sage Fabric', hex: '#4f772d' },
+│ +];
+│ +
+│ +export type CameraPresetId = 'front' | 'side' | 'top';
+│ +
+│ +export const CAMERA_PRESETS: Array<{ id: CameraPresetId; label: string }> = [
+│ +  { id: 'front', label: 'Front' },
+│ +  { id: 'side', label: 'Side' },
+│ +  { id: 'top', label: 'Top' },
+│ +];
+🔧 Patch src/components/ControlPanel.tsx  0.2s
+│ src/components/ControlPanel.tsx
+│ @@ -1,22 +1,4 @@
+│ -export interface ColorPreset {
+│ -  id: string;
+│ -  label: string;
+│ -  hex: string;
+│ -}
+│ -
+│ -export const COLOR_PRESETS: ColorPreset[] = [
+│ -  { id: 'charcoal', label: 'Charcoal Fabric', hex: '#2b2d42' },
+│ -  { id: 'crimson', label: 'Crimson Fabric', hex: '#c1121f' },
+│ -  { id: 'sage', label: 'Sage Fabric', hex: '#4f772d' },
+│ -];
+│ -
+│ -export type CameraPresetId = 'front' | 'side' | 'top';
+│ -
+│ -const CAMERA_PRESETS: Array<{ id: CameraPresetId; label: string }> = [
+│ -  { id: 'front', label: 'Front' },
+│ -  { id: 'side', label: 'Side' },
+│ -  { id: 'top', label: 'Top' },
+│ -];
+│ +import { CAMERA_PRESETS, COLOR_PRESETS, type CameraPresetId, type ColorPreset } from './presets';
+│
+│  interface ControlPanelProps {
+│    onResetCamera: () => void;
+🔧 Patch src/components/SceneViewer.tsx  0.2s
+│ src/components/SceneViewer.tsx
+│ @@ -12,7 +12,8 @@
+│    type PerspectiveCamera,
+│  } from 'three';
+│  import ErrorBoundary from './ErrorBoundary';
+│ -import ControlPanel, { type CameraPresetId, type ColorPreset } from './ControlPanel';
+│ +import ControlPanel from './ControlPanel';
+│ +import type { CameraPresetId, ColorPreset } from './presets';
+│  import '../types/debug';
+│
+│  const MODEL_URL = `${import.meta.env.BASE_URL}assets/office_chair_ref.glb`;
+💻 $ npm run build | grep -iE "error|built" + 1 command  2.1s
+
+────────────────────────────────────────
+☤ Hermes
+The color switcher, annotations and camera presets are in. npm run build and npm run lint both pass with no errors. I haven't opened the app in a browser, so none of it has been run, including clicking the hotspots and presets. blender --background wasn't run either, since no 3D generation was involved.
+
+- Color switcher: data-testid="color-switcher" holds the three buttons color-preset-charcoal, color-preset-crimson and color-preset-sage. A click sets the color on chair_seat and chair_backrest only, so getNodeMaterialColor reflects it right away.
+  - No preset is highlighted at load, because the chair keeps its original fabric color until you pick one.
+- Annotations:  - toggle-annotations-btn shows and hides the three hotspots. They are anchored to each node's world-space bounding-box center.
+  - Clicking a hotspot opens annotation-detail with a short description, and hiding annotations closes it.
+  - getActiveAnnotations() always returns all three { id, targetNode, visible } entries, with visible following the toggle. I chose that over returning an empty list when hidden, since the spec didn't say.
+- Camera presets: cam-preset-front, cam-preset-side and cam-preset-top snap the camera to fixed viewpoints, reusing the existing framing math. Front looks along +Z, Side along +X, and Top is almost straight down.
+- V0 contracts: reset-camera-btn and the other __SCENE_DEBUG__ methods are unchanged.
+
+The preset constants are in src/components/presets.ts, because the lint rule against exporting non-components from a component file failed otherwise. The rest is in src/components/ControlPanel.tsx, src/components/SceneViewer.tsx and src/App.css.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-f6119f4ad287bfad679b548506b6b41a2fa64fe30a97b7655fa25c6030b34f1d
+
+Session:        local-f6119f4ad287bfad679b548506b6b41a2fa64fe30a97b7655fa25c6030b34f1d
+Duration:       1m 28s
+Messages:       37 (1 user, 35 tool calls)

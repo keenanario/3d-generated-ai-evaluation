@@ -1,0 +1,287 @@
+Query: You are an autonomous software engineering agent working inside a local Git repository.
+Rules:
+1. Implement all requirements directly in the current working directory.
+2. Do not ask clarifying questions; make reasonable engineering decisions consistent with the specification.
+3. Preserve all existing features and debug contracts from previous stages.
+4. Before finishing, verify your work with `npm run build` (and `blender --background` for 3D generation tasks when applicable) and ensure zero build errors.
+5. Keep your edits focused and avoid redundant exploratory tool calls.
+
+---
+
+# Evolution 02 — Procedural 3D Asset Generation & Integration (S3: Articulated Robot Arm)
+
+## Objective
+Replace `public/assets/robot_arm_ref.glb` with a procedurally generated 3D Articulated Robot Arm created via the Blender Python API (`bpy`). Blender CLI (`blender`) and Khronos glTF Validator (`gltf-validator`) are available in the terminal.
+
+## Deliverables
+1. **Generator Script:** `scripts/generate_robot_arm.py` (runnable via `blender --background --python scripts/generate_robot_arm.py`).
+2. **Generated Asset:** `public/assets/robot_arm_generated.glb`.
+3. **Web Integration:** Update the web app to load `public/assets/robot_arm_generated.glb` by default while preserving all V0 and V1 features.
+
+## Coordinate System & Global Constraints
+- **Units:** Metric (1 Blender unit = 1 meter).
+- **Origin & Grounding:** Bottom center of `robot_base` rests at `(0, 0, 0)` in Blender (`Y = 0` in glTF).
+- **Canonical Orientation:** The robot arm reaches forward along `-Y` in Blender (`+Z` forward in Three.js).
+- **Target Bounding Box:** Width (X) `0.24 m ± 0.04 m`, Depth (Y) `0.42–0.50 m`, Height (Z) `0.58 m ± 0.05 m`.
+- **Mesh Hygiene:** Apply rotation/scale transforms, recalculate outward normals, total triangle count `< 25,000`.
+
+## Component & Mesh Naming Contract
+All joints and segments must be connected sequentially as a continuous kinematic chain (no floating parts), parented under `RobotArmRoot`, and named **exactly** as specified below:
+
+| Node Name | Geometry & Dimensions (Blender Z-up) | Placement & Connectivity | Default PBR Material |
+| :--- | :--- | :--- | :--- |
+| `robot_base` | Bottom flange cylinder (R=`0.12 m`, H=`0.025 m`) + pedestal column (R=`0.095 m`, H=`0.07 m`). | Flange centered at `(0, 0, 0.0125)` resting on `Z=0`; column at `(0, 0, 0.06)`. | `#2A2D34`, Metallic `0.75`, Roughness `0.4` |
+| `robot_turret` | Waist cylinder (R=`0.078 m`, H=`0.075 m`) + dual clevis plates (`0.022 × 0.09 × 0.08 m`). | Waist at `(0, 0, 0.1325)`; clevis plates at `(±0.052, 0, 0.18)`. | `#E85D04`, Metallic `0.35`, Roughness `0.35` |
+| `robot_joint_shoulder` | Horizontal actuator cylinder aligned along X-axis (R=`0.042 m`, width=`0.135 m`). | Centered at `P_shoulder = (0, 0, 0.195)` spanning between the clevis plates. | `#2A2D34`, Metallic `0.75`, Roughness `0.4` |
+| `robot_arm_lower` | Beveled rectangular link (`0.068 × 0.068 m`, length=`0.28 m`). | Connects `P_shoulder` to `P_elbow`, angled backward (`+Y`) by `18°` from `+Z`. | `#E85D04`, Metallic `0.35`, Roughness `0.35` |
+| `robot_joint_elbow` | Horizontal actuator cylinder aligned along X-axis (R=`0.036 m`, width=`0.115 m`). | Centered at `P_elbow` (top endpoint of `robot_arm_lower`). | `#2A2D34`, Metallic `0.75`, Roughness `0.4` |
+| `robot_arm_upper` | Beveled rectangular link (`0.054 × 0.054 m`, length=`0.26 m`). | Connects `P_elbow` to `P_wrist`, extending forward (`-Y`) and upward at `72°` from `+Z`. | `#E85D04`, Metallic `0.35`, Roughness `0.35` |
+| `robot_wrist` | Horizontal wrist cylinder (R=`0.028 m`, width=`0.082 m`) + short neck (`0.036 × 0.036 m`, L=`0.055 m`) + transverse palm bar (`0.095 × 0.028 × 0.028 m`). | Cylinder at `P_wrist`; neck extends forward (`-Y`) and downward `20°` to `P_palm`; palm
+bar centered at `P_palm` aligned along X. | `#2A2D34`, Metallic `0.75`, Roughness `0.4` |
+| `robot_gripper_left` | Two-segment jaw finger: base segment (`0.014 × 0.020 m`, L=`0.045 m`) + inward-pinching tip (`0.012 × 0.018 m`, L=`0.038 m`). | Attached to `P_palm` at `X = -0.036 m`, extending along the wrist's `-Y`/down-`20°` direction with the tip 
+pinching `0.014 m` inward toward `+X`. | `#B8C0CC`, Metallic `0.9`, Roughness `0.25` |
+| `robot_gripper_right` | Mirror of `robot_gripper_left` on `+X`. | Attached to `P_palm` at `X = +0.036 m`, pinching `0.014 m` inward toward `-X`. | `#B8C0CC`, Metallic `0.9`, Roughness `0.25` |
+
+## Export & Verification
+1. Export via `bpy.ops.export_scene.gltf` with `export_format='GLB'`, `export_yup=True`, `export_apply=True`, `export_materials='EXPORT'`.
+2. Run `gltf-validator public/assets/robot_arm_generated.glb` and ensure **0 errors**.
+3. Run `npm run build` and ensure exit code 0.
+💻 $ git log --stat + 4 commands  0.1s
+💻 $ cat src/components/SceneViewer.tsx src/debug/sceneStore.ts src/types/debug.ts + 1 command
+
+────────────────────────────────────────
+I need to make sure the color presets work, so the nodes with material colors have to be Mesh
+ objects with names that match their mesh, and the robot arm root stays an empty with
+ those meshes as children.
+
+I'm settling the hierarchy as flat children under RobotArmRoot, which keeps the world co
+ordinates simple. Next I'm working out the joint positions: the shoulder at the orig
+in, the elbow and wrist from the lower and upper arm angles, then the palm and gripper f
+ingers along the wrist direction.
+
+I'm estimating the bounding box now: the base flange sets the Y maximum at about 0.12, and the f
+ingertip's far end sets the Y minimum near -0.29 before adding its small cross-section.
+
+
+I'm checking whether the bounding depth reaches 0.42 once the fingertip cross-section is included, and it
+ comes out near 0.413, a bit short. I'm weighing a few ways to close that gap, including whether the
+ lower arm length is measured differently. I'm also moving on to the height, where the wrist top
+ sits around 0.57 and I want it near the 0.58 target.
+
+I'm checking the width and depth against the targets. The base flange gives a width of 0.24
+, which is fine. For depth, I'm short by about 0.007, so I'm considering starting the fingers from
+ the front face of the palm bar, which would add about 0.013 along Y and bring it to ro
+ughly 0.426. I'm also thinking about shifting the fingertip inward slightly to make the sh
+ape fit.
+
+I'm building the link geometry in bmesh, using beveled boxes and a sheared tip to pull
+ the finger end inward.
+
+I'm making each part its own object with its pivot at the joint, so the vertices stay in
+ local coordinates and the transforms are baked in. Merging several primitives into one object
+ will mean appending them together in bmesh.
+
+I'm now looking at how to build the links in bmesh with smooth shading, marking s
+harp edges where faces meet at more than 30 degrees so the caps stay crisp.
+
+I'm packing each primitive into its own temporary bmesh so I can bevel the boxes there
+, then transform it and write it into the final mesh.
+
+I'm working out how to build the link boxes: each one is a beveled box oriented along its direction, with
+ the rotation about the X axis set to match the lower arm (about -18°) or the upper arm (72
+°).
+
+I'm checking that the arm link is a box centered between the shoulder and elbow, 
+0.28 long, and that it overlaps the joint cylinders cleanly, since their radius is wider than the box
+'s half-thickness.
+
+I'm checking the turret and base next: the waist cylinder and the flange and column he
+ights all fit in the 0–0.17 range. The clevis plates sit at x ±0.052 and the shoulder cyl
+inder runs through them, so the overlap looks fine.
+
+I'm placing the pivots now: the base at the origin, the turret just above it, and the shoul
+der, elbow, wrist, and palm at their joint positions. The wrist is a cylinder along
+ X, and I'm planning a short neck box that angles forward and down toward the palm.
+
+
+I'm checking the palm bar next, which is 0.095 long along X and 0.028 square, cent
+ered on the palm point and tilted to match the neck direction. The upper arm rises ste
+eply toward the wrist, and the neck then drops about 20° to the palm. For the fingers
+, I'm setting up a local frame along the downward finger direction, with a base seg
+ment and a thinner tip segment.
+
+I'm making the finger pieces from the palm point: the base sits just in front of the palm bar's
+ face, and the tip tapers inward as it runs down. I'll build each finger shape in local coordinates and
+ then rotate it into place.
+
+I'm writing a helper that builds a box from a center, size, and rotation, with an optional shear so the fin
+ger tip can pinch inward. The vertices get set by hand and then beveled, with a sm
+aller bevel on the narrow tip.
+
+I'm settling the materials: each color gets a Principled BSDF, with the hex value converted from sR
+GB to linear. The root becomes the RobotArmRoot empty, with the default scene cleared
+ first and the export set to apply transforms with Y-up normals.
+
+I'm checking the export settings and the web integration now. The Blender-to-glTF ax
+is mapping looks right, with -Y becoming +Z and Z becoming Y. I'm still unsure whether to replace the
+ existing reference asset or keep it as a fallback.
+
+I'm checking the camera framing next: the model is about 0.58 tall and 0.42 deep, so
+ a target height of 0.3 should frame it fine. The bounding box centers horizontally in X
+ and Z, which should be enough.
+
+∴ Thought for 39s
+────────────────────────────────────────
+
+✍️ Write scripts/generate_robot_arm.py  0.1s
+│ scripts/generate_robot_arm.py
+│ @@ -0,0 +1,278 @@
+│ +"""Procedural articulated robot arm generator.
+│ +
+│ +Run with:
+│ +    blender --background --python scripts/generate_robot_arm.py
+│ +
+│ +Blender coordinate system: Z-up, metric, arm reaches forward along -Y.
+│ +Exports public/assets/robot_arm_generated.glb (glTF Y-up, so -Y -> +Z).
+│ +"""
+│ +
+│ +import math
+│ +import os
+│ +import sys
+│ +
+│ +import bmesh
+│ +import bpy
+│ +from mathutils import Matrix, Vector
+│ +
+│ +SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+│ +OUT_PATH = os.path.normpath(
+│ +    os.path.join(SCRIPT_DIR, "..", "public", "assets", "robot_arm_generated.glb")
+│ +)
+│ +
+│ +# --------------------------------------------------------------------------
+│ +# Kinematic layout
+│ +# --------------------------------------------------------------------------
+│ +P_SHOULDER = Vector((0.0, 0.0, 0.195))
+│ +
+│ +LOWER_LEN = 0.28
+│ +LOWER_DIR = Vector((0.0, math.sin(math.radians(18)), math.cos(math.radians(18))))  # back (+Y)
+│ +P_ELBOW = P_SHOULDER + LOWER_DIR * LOWER_LEN
+│ +
+│ +UPPER_LEN = 0.26
+│ +UPPER_DIR = Vector((0.0, -math.sin(math.radians(72)), math.cos(math.radians(72))))  # forward (-Y)
+│ +P_WRIST = P_ELBOW + UPPER_DIR * UPPER_LEN
+│ +
+│ +NECK_LEN = 0.055
+│ +WRIST_DIR = Vector((0.0, -math.cos(math.radians(20)), -math.sin(math.radians(20))))  # fwd + down 20deg
+│ +P_PALM = P_WRIST + WRIST_DIR * NECK_LEN
+│ +
+│ +# --------------------------------------------------------------------------
+│ +# Helpers
+│ +# --------------------------------------------------------------------------
+│ +Z_AXIS = Vector((0.0, 0.0, 1.0))
+│ +
+│ +
+│ +def basis_for(direction):
+│ +    """Rotation matrix mapping local +Z to `direction` (pure rotation about X here)."""
+│ +    return Z_AXIS.rotation_difference(direction.normalized()).to_matrix().to_4x4()
+│ +
+│ +
+│ +def srgb_to_linear(c):
+│ +    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+│ +
+│ +
+│ +def hex_to_linear(h):
+│ +    h = h.lstrip("#")
+│ +    return tuple(srgb_to_linear(int(h[i:i + 2], 16) / 255.0) for i in (0, 2, 4)) + (1.0,)
+│ +
+│ +
+│ +def make_material(name, hex_color, metallic, roughness):
+│ +    mat = bpy.data.materials.new(name)
+│ +    mat.use_nodes = True
+│ +    bsdf = mat.node_tree.nodes.get("Principled BSDF")
+│ +    bsdf.inputs["Base Color"].default_value = hex_to_linear(hex_color)
+│ +    bsdf.inputs["Metallic"].default_value = metallic
+│ +    bsdf.inputs["Roughness"].default_value = roughness
+│ +    mat.diffuse_color = hex_to_linear(hex_color)
+│ +    mat.metallic = metallic
+│ +    mat.roughness = roughness
+│ +    return mat
+│ +
+│ +
+│ +def add_cylinder(bm, center, radius, depth, axis, segments=48):
+│ +    """Cylinder centred at `center`, axis = Vector direction."""
+│ +    m = Matrix.Translation(center) @ basis_for(Vector(axis))
+│ +    res = bmesh.ops.create_cone(
+│ +        bm, cap_ends=True, cap_tris=False, segments=segments,
+│ +        radius1=radius, radius2=radius, depth=depth, matrix=m,
+│ … omitted 200 diff line(s) across 1 additional file(s)/section(s)
+
+────────────────────────────────────────
+I'm checking the shear offset: it's added in local x, so the tip starts at x0 and
+ ends at x0 plus the shear, which makes the box a parallelogram with its center shifted by half
+ the shear. That's fine, and I can drop the stray comment. The sign works out too
+, since the left side gives a negative value and the shear pushes inward toward +X.
+ I still need to see how local X maps through the rotation.
+
+The rotation about X leaves local X unchanged, so the shear stays along X. The normals
+ aren't affected by the shear, so I'll run it next.
+
+∴ Thought for 1s
+────────────────────────────────────────
+
+💻 $ sed -i '/# Shear is applied about/,+1d' scripts/generate_robot_arm.py + 3 commands  2.0s
+
+────────────────────────────────────────
+☤ Hermes
+The sed commands failed (macOS sed); I'll fix those and check the stats and the glTF structure.
+────────────────────────────────────────
+
+✗ $ python3 - <<'E' p='scripts/generate_robot_arm.py' s=open(p).read() s=s.replace(" # Shear is applied about the box centre-relative start; fix: see note below.\n\n","") open(p,'w').write(s) p='src/debug/sceneStore.ts' s=open(p).read().replace('robot_arm_ref.glb','robot_arm_generated.glb') open(p,'w').write(s) E grep -n "Shear is" scripts/*.py + 3 commands [BLOCKED: Command flagged as dangerous (script...]
+🔧 Patch scripts/generate_robot_arm.py
+│ scripts/generate_robot_arm.py
+│ @@ -223,8 +223,6 @@
+│
+│      build_object("robot_gripper_left", P_PALM, silver, finger(-1), root)
+│      build_object("robot_gripper_right", P_PALM, silver, finger(+1), root)
+│ -
+│ -    # Shear is applied about the box centre-relative start; fix: see note below.
+│
+│      # Apply transforms (none are rotated/scaled, but make it explicit) --
+│      bpy.ops.object.select_all(action="DESELECT")
+🔧 Patch src/debug/sceneStore.ts
+│ src/debug/sceneStore.ts
+│ @@ -1,7 +1,7 @@
+│  import { Box3, Vector3, type Mesh, type Object3D, type PerspectiveCamera } from 'three'
+│  import type { SceneDebugHandle } from '../types/debug'
+│
+│ -export const MODEL_URL = `${import.meta.env.BASE_URL}assets/robot_arm_ref.glb`
+│ +export const MODEL_URL = `${import.meta.env.BASE_URL}assets/robot_arm_generated.glb`
+│
+│  export const DEFAULT_CAMERA_POSITION: [number, number, number] = [0.95, 0.75, 1.15]
+│  export const DEFAULT_CONTROLS_TARGET: [number, number, number] = [0, 0.3, 0]
+💻 $ blender --background --python scripts/generate_robot_arm.py | grep 'robot_arm\]' gltf-validator public/assets/robot_arm_generated.glb + 1 command  3.1s
+
+────────────────────────────────────────
+The Y size checks out at 0.4306, which falls inside the 0.42–0.50 range, so that part
+ is settled. Next I want to look at git status to see whether the dist folder shows up, though
+ it's probably gitignored.
+
+∴ Thought for 3s
+────────────────────────────────────────
+
+────────────────────────────────────────
+☤ Hermes
+The generated arm now loads by default, and the build, lint and glTF validator all pass.- Generator: scripts/generate_robot_arm.py runs under blender --background (Blender 5.2.3) and writes public/assets/robot_arm_generated.glb. It builds the nine named parts as separate meshes under RobotArmRoot. It follows the kinematic layout from the spec (18° lower arm, 72° upper arm, 20° neck) and uses the three PBR materials from the table. The gripper tips are sheared 0.014 m inward.- Web app: MODEL_URL in src/debug/sceneStore.ts now points at robot_arm_generated.glb. Nothing else changed. Each part is a single mesh node, so the existing colour presets, annotations and debug handle work as before.
+- Checks:
+  - gltf-validator: 0 errors, 0 warnings.  - Triangles: 2,208, under the 25,000 limit.
+  - Bounding box: X 0.240 m, Y 0.431 m, Z 0.570 m. All three are inside the target ranges.
+  - npm run build and npm run lint exit 0. The build prints only the usual large-chunk warning.- Not checked: I haven't looked at the arm in the running app, so the camera framing and hotspot positions are unconfirmed.- Palm offset: I started the gripper fingers at the front face of the palm bar, 0.014 m past P_palm. Starting them at P_palm itself gave a depth of 0.413 m, just under the 0.42 m minimum.
+- Old asset: I left public/assets/robot_arm_ref.glb in place and only stopped loading it. Delete it if you want it gone.
+────────────────────────────────────────
+
+Resume this session with:
+  hermes --resume local-2e18db03ea7c9900591a04d0a3af8ee16a48c4b1a3a4b1c61747b90f3d9cb3a8
+
+Session:        local-2e18db03ea7c9900591a04d0a3af8ee16a48c4b1a3a4b1c61747b90f3d9cb3a8
+Duration:       1m 33s
+Messages:       17 (1 user, 15 tool calls)
