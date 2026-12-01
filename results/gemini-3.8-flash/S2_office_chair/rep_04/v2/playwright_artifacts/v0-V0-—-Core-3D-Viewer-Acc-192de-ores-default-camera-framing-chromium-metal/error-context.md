@@ -15,7 +15,7 @@
 Error: expect(received).toBeLessThan(expected)
 
 Expected: < 0.08
-Received:   0.6342681558316356
+Received:   0.6075102907236266
 ```
 
 # Page snapshot
